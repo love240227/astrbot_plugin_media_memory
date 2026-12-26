@@ -1,0 +1,35 @@
+name: selftest
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "astrbot==4.30.5"
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+      - name: Run offline selftests
+        run: |
+          python -X utf8 -B tests/selftest.py
+          python -X utf8 -B tests/caption_core_test.py
+          python -X utf8 -B tests/store_caption_test.py
+          python -X utf8 -B tests/query_rewrite_test.py
+          python -X utf8 -B tests/semantic_recall_test.py
+          python -X utf8 -B tests/video_core_test.py
+          python -X utf8 -B tests/video_store_test.py
+          python -X utf8 -B tests/video_pending_test.py
+          python -X utf8 -B tests/video_worker_test.py
+          python -X utf8 -B tests/video_notify_test.py

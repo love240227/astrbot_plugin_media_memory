@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime data created by running the plugin. Keep tracked templates.
+data/*
+!data/t2i_templates/
+tmp/
+_selftest_tmp/
+_selftest_tmp_*/
+_tmp_selftest/
+_w_*/
+_dlprobe/
+*.log
+*.pid
+
+# Local outputs / caches
+audio/
+cache/
+logs/
+output/
+node_modules/

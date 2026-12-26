@@ -1,0 +1,1 @@
+"""AstrBot media-memory plugin."""

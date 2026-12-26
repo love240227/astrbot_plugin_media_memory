@@ -1,0 +1,237 @@
+{
+  "enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "图片读取与档案总开关"
+  },
+  "service_url": {
+    "type": "string",
+    "default": "http://127.0.0.1:8770",
+    "description": "本地 OCR 服务地址（只在笔记本本地）"
+  },
+  "ocr_timeout_seconds": {
+    "type": "float",
+    "default": 20.0,
+    "description": "单张 OCR 的 HTTP 等待上限（秒）"
+  },
+  "retention_days": {
+    "type": "float",
+    "default": 30.0,
+    "description": "未置顶图片的保留天数；置顶图片不自动过期"
+  },
+  "max_images": {
+    "type": "int",
+    "default": 500,
+    "description": "图片档案最多条数；满时先清最久未用的未置顶图"
+  },
+  "max_images_mb": {
+    "type": "int",
+    "default": 500,
+    "description": "图片档案最大总字节数（MB）；绝不会为了腾空间删除已置顶图"
+  },
+  "max_archive_mb": {
+    "type": "int",
+    "default": 32,
+    "description": "单张图片允许归档的最大体积（MB）"
+  },
+  "max_image_pixels": {
+    "type": "int",
+    "default": 24000000,
+    "description": "单张图片允许归档的最大像素数"
+  },
+  "max_ocr_mb": {
+    "type": "int",
+    "default": 24,
+    "description": "单张图片允许送去本地 OCR 的最大体积（MB）"
+  },
+  "max_ocr_pixels": {
+    "type": "int",
+    "default": 24000000,
+    "description": "单张图片允许送去本地 OCR 的最大像素数"
+  },
+  "max_stored_ocr_chars": {
+    "type": "int",
+    "default": 20000,
+    "description": "SQLite 中每张图片保存的 OCR 文本上限；超出会明确标记未保存后文"
+  },
+  "max_response_ocr_chars": {
+    "type": "int",
+    "default": 4000,
+    "description": "read_image_text 一次返回模型的最大字数；超出会明确标注"
+  },
+  "max_preview_pixels": {
+    "type": "int",
+    "default": 1500000,
+    "description": "recall_image / zoom_image 工具图的最大像素数；超出按比例缩小"
+  },
+  "max_tool_image_mb": {
+    "type": "int",
+    "default": 2,
+    "description": "recall_image / zoom_image 单张工具图的最大字节数（MB）"
+  },
+  "max_zoom_per_turn": {
+    "type": "int",
+    "default": 3,
+    "description": "同一轮消息最多放大几次局部"
+  },
+  "recall_candidates": {
+    "type": "int",
+    "default": 3,
+    "description": "recall_image 按文字线索最多列几个候选；只把搜索排序（置顶/最近使用/最近出现，非相关度）的首个候选图附回"
+  },
+  "caption_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "是否为已触发并归档的图片自动生成模型短描述（只用于按描述查找，不改普通看图）"
+  },
+  "caption_timeout_seconds": {
+    "type": "float",
+    "default": 30.0,
+    "description": "单张图片短描述调用的等待上限（秒）；超时只标记描述失败"
+  },
+  "max_caption_chars": {
+    "type": "int",
+    "default": 400,
+    "description": "单张图片短描述解析与保存的字符上限；超长按失败处理，不截断保存"
+  },
+  "caption_retry_after_seconds": {
+    "type": "float",
+    "default": 300.0,
+    "description": "短描述失败后，同一张图再次触发时至少间隔多少秒才重试"
+  },
+  "query_rewrite_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "recall_image 按关键词没搜到时，是否用当前会话主模型同义改写后再搜（只发送检索词，不带档案/OCR/图片/历史/工具；命中会标明可能是推测）"
+  },
+  "query_rewrite_timeout_seconds": {
+    "type": "float",
+    "default": 8.0,
+    "description": "单次查询改写的等待上限（秒，含获取当前会话 provider 与模型生成）；超时按无改写退化，不影响正常回复"
+  },
+  "query_rewrite_max_queries": {
+    "type": "int",
+    "default": 3,
+    "description": "一次查询改写最多采用几条改写词（每条≤80字、空格分词按 AND，最多8个词）；命中后按现有搜索排序（置顶/最近使用/最近出现，非相关度）只附回首个候选图"
+  },
+  "query_rewrite_max_per_turn": {
+    "type": "int",
+    "default": 2,
+    "description": "同一轮事件最多发起几次查询改写调用（0 表示本轮不发起）；同一轮里重复的检索词直接复用结果，不重复调用模型"
+  },
+  "semantic_recall_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "recall_image 原词关键词无命中后，是否先把检索词和本会话带短描述的候选（仅 image_id+短描述，不含图片/OCR/用户说明/历史/工具）交给当前会话主模型做一次语义挑选；命中标注可能是推测，未选出则回退同义改写"
+  },
+  "semantic_recall_timeout_seconds": {
+    "type": "float",
+    "default": 10.0,
+    "description": "单次语义候选挑选的等待上限（秒，含获取当前会话 provider 与模型生成）；超时按无挑选退化到同义改写，不影响正常回复"
+  },
+  "semantic_recall_max_candidates": {
+    "type": "int",
+    "default": 20,
+    "description": "每次语义挑选最多发送多少条本会话带短描述的候选档案（按置顶/最近使用/最近出现排序，非相关度）；越大越耗文本与时间"
+  },
+  "semantic_recall_max_per_turn": {
+    "type": "int",
+    "default": 2,
+    "description": "同一轮事件最多发起几次语义候选挑选调用（0 表示本轮不发起）；同一轮里重复的检索词直接复用结果，不重复调用模型；与同义改写次数各自独立"
+  },
+  "video_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "视频分析（watch_video / recall_video）总开关；关闭时两个工具只返回固定话术，不触达任何外部服务，后台 worker 不启动"
+  },
+  "video_auto_notify_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "视频笔记 ready 后是否由本插件调用 AstrBot 官方 wake_main_agent(source=plugin) 在本会话自动接着回复；关闭则恢复纯拉模式。失败/中断/摘要失败不推送；启动不补发旧 pending"
+  },
+  "video_extractor_url": {
+    "type": "string",
+    "default": "http://127.0.0.1:8765",
+    "description": "本地内容提取器地址（B 站视频 /extract、/download、/tasks；只在本地）"
+  },
+  "video_max_duration_s": {
+    "type": "int",
+    "default": 600,
+    "description": "视频时长上限（秒）；超限整任务拒绝，不偷偷截短；配置范围 1~600"
+  },
+  "video_max_source_mb": {
+    "type": "int",
+    "default": 200,
+    "description": "单个视频源文件/QQ 视频附件允许的最大体积（MB）；超限拒绝不复制；配置范围 1~200"
+  },
+  "video_max_frames": {
+    "type": "int",
+    "default": 8,
+    "description": "每次分析最多抽取并保留的关键帧数；配置范围 1~8"
+  },
+  "video_frame_max_width": {
+    "type": "int",
+    "default": 1280,
+    "description": "关键帧最大宽度（像素）；配置范围 160~1280"
+  },
+  "video_quality": {
+    "type": "int",
+    "default": 720,
+    "description": "传给 8765 /download 的清晰度（短边像素上限）；配置范围 144~1080"
+  },
+  "video_session_per_hour": {
+    "type": "int",
+    "default": 3,
+    "description": "每个会话（UMO）每小时最多新建几个视频分析任务（只看新建 job，按 created_at 持久计数，重启不清零）"
+  },
+  "video_session_per_day": {
+    "type": "int",
+    "default": 10,
+    "description": "每个会话每天最多新建几个视频分析任务（持久计数，重启不清零）"
+  },
+  "video_queue_max": {
+    "type": "int",
+    "default": 10,
+    "description": "全局排队中的视频任务上限；已满时拒绝新建并提示稍后再试"
+  },
+  "video_retention_days": {
+    "type": "float",
+    "default": 30.0,
+    "description": "视频笔记未使用多少天后自动清理（按 last_used_at；首版没有视频置顶）"
+  },
+  "video_max_notes": {
+    "type": "int",
+    "default": 200,
+    "description": "全部会话合计最多保留多少条视频笔记；超限按 last_used_at 最久未用淘汰（不保留置顶）"
+  },
+  "video_max_notes_mb": {
+    "type": "int",
+    "default": 1024,
+    "description": "全部会话合计视频笔记（关键帧文件 + 文本）的最大体积（MB）；超限按 last_used_at 最久未用淘汰"
+  },
+  "video_jobs_retention_days": {
+    "type": "float",
+    "default": 30.0,
+    "description": "旧视频任务记录（已终态）保留天数；未终态 job 不在此清理"
+  },
+  "video_note_timeout_s": {
+    "type": "float",
+    "default": 90.0,
+    "description": "视频笔记生成（一次多图无工具调用，含获取当前会话 provider）的等待上限（秒）；超时只标记 note_status=failed，保留转写/帧证据"
+  },
+  "video_max_transcript_chars": {
+    "type": "int",
+    "default": 20000,
+    "description": "保存/送入笔记提示的转写文本最大字符数；超出会显式标记 truncated，不静默截断"
+  },
+  "video_pending_ttl_s": {
+    "type": "float",
+    "default": 300.0,
+    "description": "同会话同发送人“刚发过但没唤醒机器人的 QQ 视频附件”在内存里保留多少秒，供随后 @/引用时 watch_video 取用；0 表示关闭；配置范围 0~3600"
+  },
+  "video_pending_max": {
+    "type": "int",
+    "default": 20,
+    "description": "内存里最多保留多少条未唤醒的视频消息记录（全局上限，超出按时间淘汰最旧；配置范围 1~200）"
+  }
+}

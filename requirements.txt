@@ -1,0 +1,1 @@
+# No extra runtime packages: Pillow and mcp are already provided by AstrBot 4.30.x.
