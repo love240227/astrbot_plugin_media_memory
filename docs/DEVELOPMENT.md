@@ -70,7 +70,7 @@
 
 配置文件是标准 AstrBot 插件 `_conf_schema.json`（无密钥）。关键默认值：档案 30 天/500 张/500MB，单图入库 ≤32MB、≤24MP；工具图单张 ≤2MB、≤1.5MP；每轮最多放大 3 次。短描述默认开启，超时 30 秒、解析/保存最多 400 字（超长按失败处理，不截断保存）、失败重试冷却 300 秒；可单独用 `caption_enabled=false` 关闭。语义候选默认开启，超时 10 秒、最多发 20 条候选、每轮最多 2 次调用；可用 `semantic_recall_enabled=false` 关闭。同义改写默认开启，超时 8 秒、一次最多 3 条改写词、每轮最多 2 次改写调用（另有上表四项配置）；可用 `query_rewrite_enabled=false` 关闭。**当前 AstrBot 4.30.2 的 `openai_responses` 适配器不消费每请求的 `temperature`/`max_tokens`**，所以插件不把 token 数当硬上限（也没有该配置项）；实际输出仍受固定提示和解析长度门约束，成本需上线后实测：原词命中不调用任何额外模型；原词无命中且本 UMO 有带短描述候选时会先发一次语义候选调用（候选越多文本越长），语义未选出才可能再发一次同义改写调用；每轮各自有次数上限。默认 20 条候选（每条 caption 默认上限 400 字，池文本量随 caption 长度增长），不想要这份成本可关语义或调小 `semantic_recall_max_candidates`。`service_url` 默认 `http://127.0.0.1:8770`，服务脚本在 `projects/local-media/`。
 
-笔记本使用独立 venv：`E:\AI\model\vision-ocr\venv`。服务启动/状态/停止：
+笔记本使用独立的 vision-ocr venv。服务启动/状态/停止：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File <path-to-local-media>\manage.ps1 -Action start
