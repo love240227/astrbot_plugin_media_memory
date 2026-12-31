@@ -813,6 +813,7 @@ class ConfigTests(unittest.TestCase):
             "video_retention_days": 30.0,
             "video_max_notes": 200,
             "video_max_notes_mb": 1024,
+            "video_prune_interval_minutes": 60,
             "video_jobs_retention_days": 30.0,
             "video_note_timeout_s": 90.0,
             "video_max_transcript_chars": 20000,
@@ -846,24 +847,28 @@ class ConfigTests(unittest.TestCase):
                 "max_total_mb": -1,
                 "pin_max_per_umo": -1,
                 "pin_max_total": -1,
+                "video_prune_interval_minutes": -5,
             }
         )
         self.assertEqual(cfg.max_total_images, 0)
         self.assertEqual(cfg.max_total_mb, 0)
         self.assertEqual(cfg.pin_max_per_umo, 0)
         self.assertEqual(cfg.pin_max_total, 0)
+        self.assertEqual(cfg.video_prune_interval_minutes, 0)
         clamped = MediaConfig.from_config(
             {
                 "max_total_images": 5_000_000,
                 "max_total_mb": 5_000_000,
                 "pin_max_per_umo": 5_000_000,
                 "pin_max_total": 5_000_000,
+                "video_prune_interval_minutes": 5_000,
             }
         )
         self.assertEqual(clamped.max_total_images, 1_000_000)
         self.assertEqual(clamped.max_total_mb, 1_000_000)
         self.assertEqual(clamped.pin_max_per_umo, 100_000)
         self.assertEqual(clamped.pin_max_total, 1_000_000)
+        self.assertEqual(clamped.video_prune_interval_minutes, 1440)
         relaxed = MediaConfig.from_config(
             {"pin_admin_only": False, "image_delete_admin_only": False}
         )
@@ -922,6 +927,7 @@ class ConfigTests(unittest.TestCase):
             "video_retention_days",
             "video_max_notes",
             "video_max_notes_mb",
+            "video_prune_interval_minutes",
             "video_jobs_retention_days",
             "video_note_timeout_s",
             "video_max_transcript_chars",

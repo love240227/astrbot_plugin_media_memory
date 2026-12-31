@@ -80,6 +80,7 @@ class MediaConfig:
     video_retention_days: float = 30.0
     video_max_notes: int = 200
     video_max_notes_mb: int = 1024
+    video_prune_interval_minutes: int = 60
     video_jobs_retention_days: float = 30.0
     video_note_timeout_s: float = 90.0
     video_max_transcript_chars: int = 20000
@@ -284,6 +285,13 @@ class MediaConfig:
                 default.video_max_notes_mb,
                 1,
                 100000,
+            ),
+            video_prune_interval_minutes=_bounded_int(
+                raw,
+                "video_prune_interval_minutes",
+                default.video_prune_interval_minutes,
+                0,
+                1440,
             ),
             video_jobs_retention_days=_bounded_float(
                 raw,

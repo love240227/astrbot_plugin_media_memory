@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import json
 import shutil
@@ -272,6 +273,10 @@ class MediaMemoryPlugin(Star):
             ttl_seconds=self.cfg.video_pending_ttl_s,
             max_entries=self.cfg.video_pending_max,
         )
+        self._video_prune_task: asyncio.Task | None = None
+        self._video_prune_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._video_prune_interval_s = float(self.cfg.video_prune_interval_minutes) * 60.0
+        self._last_video_prune: float | None = None
 
     # ── 视频完成自动通知：单消费者 notifier（at-most-once 入队） ──────────────
 
@@ -412,19 +417,99 @@ class MediaMemoryPlugin(Star):
                 f"reason=internal type={type(exc).__name__}"
             )
 
+    async def _prune_videos_once(self, trigger: str = "manual") -> dict[str, int]:
+        """Run ``video_store.prune`` in a single background thread.
+
+        Serialized with the worker via ``VideoWorker.activity_lock`` so a prune
+        can never race with an in-flight job (frame persist -> create_note).
+        Only aggregate counts/byte totals are logged, never video ids or text.
+        """
+        async with self.video_worker.activity_lock:
+            if self._video_prune_executor is None:
+                self._video_prune_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="mm-video-prune"
+                )
+            loop = asyncio.get_running_loop()
+            params = {
+                "now": time.time(),
+                "retention_days": self.cfg.video_retention_days,
+                "max_notes": self.cfg.video_max_notes,
+                "max_notes_bytes": self.cfg.video_max_notes_bytes,
+                "jobs_retention_days": self.cfg.video_jobs_retention_days,
+            }
+            result = await loop.run_in_executor(
+                self._video_prune_executor,
+                lambda: self.video_store.prune(**params),
+            )
+        self._last_video_prune = time.monotonic()
+        changed = any(
+            result.get(key)
+            for key in (
+                "notes_removed",
+                "jobs_removed",
+                "notifications_removed",
+                "orphans_removed",
+            )
+        )
+        if trigger != "periodic" or changed:
+            logger.info(
+                f"[media_memory] video_prune trigger={trigger} "
+                f"notes_removed={result.get('notes_removed', 0)} "
+                f"jobs_removed={result.get('jobs_removed', 0)} "
+                f"notifications_removed={result.get('notifications_removed', 0)} "
+                f"orphans_removed={result.get('orphans_removed', 0)} "
+                f"freed_bytes={result.get('freed_bytes', 0)} "
+                f"kept_notes={result.get('kept_notes', 0)}"
+            )
+        return result
+
+    async def _video_prune_loop(self) -> None:
+        while True:
+            interval = float(self._video_prune_interval_s)
+            if interval <= 0:
+                return
+            await asyncio.sleep(interval)
+            try:
+                await self._prune_videos_once(trigger="periodic")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                logger.warning(
+                    f"[media_memory] video_prune trigger=periodic status=failed "
+                    f"type={type(exc).__name__}"
+                )
+
+    def _ensure_video_prune_task(self) -> None:
+        if self._video_prune_interval_s > 0 and (
+            self._video_prune_task is None or self._video_prune_task.done()
+        ):
+            self._video_prune_task = asyncio.create_task(
+                self._video_prune_loop(), name="media_memory_video_prune"
+            )
+
     async def initialize(self) -> None:
         pruned = self.store.prune()
         # Video recovery is local-only: mark non-terminal jobs interrupted, drop
         # all temporary files, enforce note/job retention + orphan cleanup.
         interrupted = self.video_store.recover_interrupted()
         tmp_removed = self.video_store.clear_video_tmp()
-        video_pruned = self.video_store.prune(
-            now=time.time(),
-            retention_days=self.cfg.video_retention_days,
-            max_notes=self.cfg.video_max_notes,
-            max_notes_bytes=self.cfg.video_max_notes_bytes,
-            jobs_retention_days=self.cfg.video_jobs_retention_days,
-        )
+        try:
+            video_pruned = await self._prune_videos_once(trigger="startup")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - cleanup failure never blocks startup
+            logger.warning(
+                f"[media_memory] video_prune trigger=startup status=failed "
+                f"type={type(exc).__name__}"
+            )
+            video_pruned = {
+                "notes_removed": 0,
+                "freed_bytes": 0,
+                "jobs_removed": 0,
+                "notifications_removed": 0,
+                "orphans_removed": 0,
+                "kept_notes": 0,
+            }
         suppressed_notify = 0
         try:
             # A previous process may have left pending outbox rows. Never
@@ -444,6 +529,9 @@ class MediaMemoryPlugin(Star):
                 self.video_worker.start()
             except RuntimeError:
                 pass
+        # Runtime cleanup runs even when video_enabled=false (old data is still
+        # pruned); interval 0 keeps the old "startup cleanup only" behaviour.
+        self._ensure_video_prune_task()
         logger.info(
             f"[media_memory] v{__version__} 已加载：图片档案在 {self.store.data_dir}；"
             f"本次清理 {pruned['removed']} 条；OCR={self.cfg.service_url}；"
@@ -458,10 +546,30 @@ class MediaMemoryPlugin(Star):
         )
 
     async def terminate(self) -> None:
+        # Stop the periodic prune task first. If a prune thread is in flight,
+        # cancelling only stops awaiting its result; shutdown(wait=True) below
+        # waits for that thread before store.close() so no background thread
+        # touches the closed SQLite connection.
+        prune_task = self._video_prune_task
+        self._video_prune_task = None
+        if prune_task is not None:
+            if not prune_task.done():
+                prune_task.cancel()
+            try:
+                await prune_task
+            except (asyncio.CancelledError, Exception):
+                pass
         try:
             await self.video_worker.stop()
         except Exception:  # noqa: BLE001 - shutdown must still close caption/store
             pass
+        prune_executor = self._video_prune_executor
+        self._video_prune_executor = None
+        if prune_executor is not None:
+            try:
+                await asyncio.to_thread(prune_executor.shutdown, wait=True)
+            except Exception:  # noqa: BLE001 - shutdown must still close the store
+                pass
         notify_task = self._notify_task
         self._notify_task = None
         if notify_task is not None:

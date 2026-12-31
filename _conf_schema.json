@@ -239,6 +239,11 @@
     "default": 1024,
     "description": "每个会话（UMO）视频笔记（关键帧文件 + 文本）的最大体积（MB）；超限只淘汰本会话最久未用的笔记；总量随会话数增长"
   },
+  "video_prune_interval_minutes": {
+    "type": "int",
+    "default": 60,
+    "description": "运行期视频清理的周期（分钟）；0=关闭周期任务（仅启动时清理一次）；配置范围 0~1440，改后需重载插件"
+  },
   "video_jobs_retention_days": {
     "type": "float",
     "default": 30.0,

@@ -215,6 +215,10 @@ class VideoWorker:
         self.task_poll_timeout = 10.0
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._runner: asyncio.Task | None = None
+        # Held while a job is being processed so the plugin's periodic video
+        # prune (main._prune_videos_once) can never run concurrently with an
+        # in-flight job (for example between _persist_frames and create_note).
+        self.activity_lock = asyncio.Lock()
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -249,7 +253,8 @@ class VideoWorker:
         while True:
             job_id = await self._queue.get()
             try:
-                await self._process(job_id)
+                async with self.activity_lock:
+                    await self._process(job_id)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - worker must never die/leak
