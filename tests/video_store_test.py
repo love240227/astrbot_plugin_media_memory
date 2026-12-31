@@ -702,6 +702,121 @@ class VideoStoreTests(unittest.TestCase):
         self.assertIsNotNone(self.store.get("umo-img", image["image_id"], now=base))
         self.assertIsNotNone(self.store.get("umo-img", image["image_id"], now=base)["caption"])
 
+    def test_prune_count_quota_is_per_umo_and_never_cross_evicts(self) -> None:
+        base = 1_700_000_000.0
+        _, a_old = self._make_note(
+            umo="umo-a",
+            source_key="url:a-old",
+            created_at=base,
+            last_used_at=base + 1,
+            frame_sizes=(100,),
+        )
+        _, a_new = self._make_note(
+            umo="umo-a",
+            source_key="url:a-new",
+            created_at=base + 1,
+            last_used_at=base + 2,
+            frame_sizes=(100,),
+        )
+        _, b_only = self._make_note(
+            umo="umo-b",
+            source_key="url:b-only",
+            created_at=base + 2,
+            last_used_at=base + 3,
+            frame_sizes=(100,),
+        )
+        result = self.vs.prune(
+            now=base + 100,
+            retention_days=30.0,
+            max_notes=1,
+            max_notes_bytes=10**9,
+            jobs_retention_days=30.0,
+        )
+        # umo-a (2 notes, limit 1) loses only its own oldest note; umo-b keeps
+        # its single note even though it is newer than nothing else in umo-a.
+        self.assertEqual(result["notes_removed"], 1)
+        self.assertEqual(result["kept_notes"], 2)
+        self.assertIsNone(self.vs.get_note("umo-a", a_old["video_id"]))
+        self.assertIsNotNone(self.vs.get_note("umo-a", a_new["video_id"]))
+        self.assertIsNotNone(self.vs.get_note("umo-b", b_only["video_id"]))
+        self.assertFalse((self.vs.video_dir / a_old["video_id"]).exists())
+        self.assertTrue((self.vs.video_dir / a_new["video_id"]).exists())
+        self.assertTrue((self.vs.video_dir / b_only["video_id"]).exists())
+
+    def test_prune_byte_quota_is_per_umo(self) -> None:
+        base = 1_710_000_000.0
+        _, a_old = self._make_note(
+            umo="umo-a",
+            source_key="url:a-old",
+            created_at=base,
+            last_used_at=base + 1,
+            frame_sizes=(3000,),
+        )
+        _, a_new = self._make_note(
+            umo="umo-a",
+            source_key="url:a-new",
+            created_at=base + 1,
+            last_used_at=base + 2,
+            frame_sizes=(3000,),
+        )
+        _, b_only = self._make_note(
+            umo="umo-b",
+            source_key="url:b-only",
+            created_at=base + 2,
+            last_used_at=base + 3,
+            frame_sizes=(100,),
+        )
+        w_old = self.vs._note_bytes_locked(self.vs.get_note("umo-a", a_old["video_id"]))
+        w_new = self.vs._note_bytes_locked(self.vs.get_note("umo-a", a_new["video_id"]))
+        w_b = self.vs._note_bytes_locked(self.vs.get_note("umo-b", b_only["video_id"]))
+        # A cap every single note fits under, but umo-a's two notes exceed, and
+        # (after evicting a_old) the old global pool would still exceed because
+        # a_new + b_only > cap and would evict a_new too. Per-UMO must keep a_new.
+        cap = max(w_old, w_new, w_b) + 50
+        self.assertGreater(w_new + w_b, cap)
+        self.assertGreater(w_old + w_new, cap)
+        result = self.vs.prune(
+            now=base + 100,
+            retention_days=30.0,
+            max_notes=200,
+            max_notes_bytes=cap,
+            jobs_retention_days=30.0,
+        )
+        self.assertEqual(result["notes_removed"], 1)
+        self.assertEqual(result["kept_notes"], 2)
+        self.assertIsNone(self.vs.get_note("umo-a", a_old["video_id"]))
+        self.assertIsNotNone(self.vs.get_note("umo-a", a_new["video_id"]))
+        self.assertIsNotNone(self.vs.get_note("umo-b", b_only["video_id"]))
+
+    def test_prune_ttl_is_still_global_across_umos(self) -> None:
+        base = 1_720_000_000.0
+        _, old_a = self._make_note(
+            umo="umo-a",
+            source_key="url:old-a",
+            created_at=base,
+            last_used_at=base,
+            frame_sizes=(100,),
+        )
+        _, fresh_b = self._make_note(
+            umo="umo-b",
+            source_key="url:fresh-b",
+            created_at=base + 31 * 86400,
+            last_used_at=base + 31 * 86400,
+            frame_sizes=(100,),
+        )
+        result = self.vs.prune(
+            now=base + 32 * 86400,
+            retention_days=30.0,
+            max_notes=200,
+            max_notes_bytes=10**9,
+            jobs_retention_days=30.0,
+        )
+        # TTL is evaluated globally by last_used_at, regardless of UMO.
+        self.assertEqual(result["notes_removed"], 1)
+        self.assertEqual(result["kept_notes"], 1)
+        self.assertIsNone(self.vs.get_note("umo-a", old_a["video_id"]))
+        self.assertIsNotNone(self.vs.get_note("umo-b", fresh_b["video_id"]))
+
     def test_orphan_cleanup_only_inside_video_root(self) -> None:
         _, note1 = self._make_note(source_key="url:o1", frame_sizes=(10, 10))
         _, note2 = self._make_note(source_key="url:o2", frame_sizes=(10,))

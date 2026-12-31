@@ -2,7 +2,7 @@
 
 按需媒体记忆：归档对话中出现过的图片与视频证据，生成可检索的图片档案和视频笔记，让模型之后还能「想起」并查看它们。
 
-- 当前版本：**v0.7.0**
+- 当前版本：**v0.7.1**
 - 许可证：MIT License（见 [LICENSE](LICENSE)）
 - 包名：`astrbot_plugin_media_memory`
 
@@ -13,7 +13,8 @@
 - **OCR 读字**：可选外部 OCR 服务读小字/表格；支持固定网格局部放大（`zoom_image`）。
 - **视频笔记**：对当前消息里的 B站视频或符合条件的 QQ 视频附件，后台分析（下载/转写/抽帧/OCR），由当前会话模型生成笔记；`recall_video` 按 ID/关键词/时间点读取证据。
 - **自动通知**：视频笔记就绪后可调用 AstrBot 的 `wake_main_agent` 在本会话自动接着汇报（可关）。
-- **容量与保留**：置顶、TTL、数量/容量上限；不同会话互不可见。
+- **容量与保留**：图片配额按会话（默认每会话 500 张/500MB），另有全库封顶（默认 2000 张/2000MB，只拒绝新增、不淘汰其他会话）；置顶默认仅管理员、上限每会话 50/全库 200（历史置顶保留）；视频笔记配额按会话（默认 200 条/1GB），启动清理一次并按周期（默认 60 分钟，可配 0 关闭）在运行期继续清理；不同会话互不可见。
+- **安全边界**：`media.sqlite3` 的 `schema_version` 在打开前只读校验，高于本插件支持版本或非法时拒绝加载且不修改数据库与 `archive/`（fail-closed）。
 
 ## 前置条件：外部服务（均不在本仓库）
 
@@ -43,7 +44,7 @@
 | `read_image_text` | 用 OCR 读已归档图片里的文字（需要 8770 服务） |
 | `recall_image` | 按 `image_id`、文字线索、`query` 或 `recent=true` 取回本会话的旧图 |
 | `zoom_image` | 对图片固定网格放大局部再读（单轮有次数上限） |
-| `remember_image` | 主动记录/标记一张图片 |
+| `remember_image` | 置顶/取消置顶/删除本会话的一张图片：`action="pin"`（缺省）/`"unpin"`/`"delete"`；置顶与删除默认仅管理员可做（`pin_admin_only` / `image_delete_admin_only` 可配置放开），置顶受上限约束 |
 | `watch_video` | 提交 B站视频或 QQ 视频附件做后台分析，立即返回（入队） |
 | `recall_video` | 按 `video_id` / 关键词 / 时间点取回本会话视频笔记与证据 |
 
@@ -54,7 +55,10 @@
 | `enabled` | `true` | 总开关 |
 | `service_url` | `http://127.0.0.1:8770` | OCR / 视频分析服务地址 |
 | `ocr_timeout_seconds` | 见配置页 | 单张 OCR 等待上限 |
-| `retention_days` / `max_images` / `max_images_mb` | `30` / `500` / `500` | 未置顶图片的保留天数与上限 |
+| `retention_days` / `max_images` / `max_images_mb` | `30` / `500` / `500` | 未置顶图片的保留天数；**每个会话**最多保留的图片条数/体积（MB）；满时只清本会话最久未用的未置顶图 |
+| `max_total_images` / `max_total_mb` | `2000` / `2000` | 全库图片总条数/总体积封顶（0=不限）；只在新增归档时检查，超限返回 `quota_full`，**不会跨会话淘汰**旧图 |
+| `pin_max_per_umo` / `pin_max_total` | `50` / `200` | 每会话 / 全库最多置顶张数（0=不限）；只拒绝新增置顶，历史置顶保留 |
+| `pin_admin_only` / `image_delete_admin_only` | `true` / `true` | 置顶/取消置顶、删除默认仅管理员可做；设为 `false` 放开给所有成员（仍受上限约束） |
 | `max_archive_mb` / `max_image_pixels` | 见配置页 | 单张可归档图片的大小/像素上限 |
 | `caption_enabled` | `true` | 是否为归档图片自动生成模型短描述 |
 | `query_rewrite_enabled` / `semantic_recall_enabled` | 见配置页 | 关键词搜不到时的兜底（同义改写 / 语义候选） |
@@ -64,6 +68,8 @@
 | `video_max_duration_s` / `video_max_source_mb` | 见配置页 | 视频时长 / 源文件大小上限 |
 | `video_max_frames` / `video_quality` | 见配置页 | 关键帧数量 / 清晰度 |
 | `video_session_per_hour` / `video_queue_max` | 见配置页 | 每会话每小时任务数 / 全局排队上限 |
+| `video_max_notes` / `video_max_notes_mb` | `200` / `1024` | **每个会话**最多保留的视频笔记条数/体积（MB）；超限只淘汰本会话最久未用的笔记，总量随会话数增长 |
+| `video_prune_interval_minutes` | `60` | 运行期视频清理周期（分钟）；`0`=只在启动时清理一次 |
 
 完整项（含敏感度/检索上限/保留期）见插件配置页或 `_conf_schema.json`。
 
@@ -74,6 +80,8 @@ python -m pip install "astrbot==4.30.5"
 python -X utf8 -B tests/selftest.py
 python -X utf8 -B tests/caption_core_test.py
 python -X utf8 -B tests/store_caption_test.py
+python -X utf8 -B tests/store_schema_test.py
+python -X utf8 -B tests/store_quota_test.py
 python -X utf8 -B tests/query_rewrite_test.py
 python -X utf8 -B tests/semantic_recall_test.py
 python -X utf8 -B tests/video_core_test.py
@@ -83,7 +91,7 @@ python -X utf8 -B tests/video_worker_test.py
 python -X utf8 -B tests/video_notify_test.py
 ```
 
-上述 10 个离线脚本在 CI 中全部运行；`tests/live_ocr_check.py` 需要真实 OCR 服务，不在 CI 中运行。
+上述 12 个离线脚本（共 268 条用例）在 CI 中全部运行；`tests/live_ocr_check.py` 需要真实 OCR 服务，不在 CI 中运行。
 
 ## 数据与隐私
 
@@ -91,10 +99,29 @@ python -X utf8 -B tests/video_notify_test.py
 - 删除操作只删本插件记录与派生文本，不删 AstrBot 事件库副本、QQ 或大模型服务方的记录。
 - 短描述/改写/笔记由模型生成，可能出错，仅作检索线索；模型看到的仍是原图/转写证据。
 
+## 配额、置顶权限与清理（v0.7.1）
+
+- **图片配额**：`max_images` / `max_images_mb` 是**每个会话**的上限（默认 500 张 / 500MB）。满时只淘汰本会话最久未用的未置顶图，不会动其他会话；已置顶的图永远不会因配额被淘汰。
+- **全库封顶**：`max_total_images` / `max_total_mb`（默认 2000 张 / 2000MB，`0`=不限）是全局池，只在新增归档时检查；达到封顶后所有会话的新图暂停归档（`quota_full`），**不会**为了腾空间删任何会话的旧图；可取消置顶/删除旧图释放。判定顺序为「全局预检 → 本会话淘汰 → 全局复核」，全局预检不通过时不会先删本会话旧图。
+- **置顶上限**：`pin_max_per_umo=50`、`pin_max_total=200`（`0`=不限），只检查新增置顶；历史已置顶（包括超过上限的）保留且可继续更新备注，不会自动取消；取消置顶后按 30 天/配额规则正常清理。
+- **权限**：`remember_image` 的 `pin`/`unpin` 默认仅管理员（`pin_admin_only=true`），`delete` 默认仅管理员（`image_delete_admin_only=true`），按 `event.is_admin()` 判定；需要开放给普通成员时可在配置页设为 `false`。`unpin` 保留用户备注；`delete` 删除本插件档案记录与归档原图，不影响 AstrBot 事件库/QQ/模型服务方副本。
+- **视频清理**：`video_max_notes` / `video_max_notes_mb` 改为每会话上限（默认 200 条 / 1GB），`prune` 按 UMO 分组 LRU；本版**没有**视频全局封顶，总占用随会话数增长。TTL 与旧 job 清理仍为全局。启动先清理一次，之后每 `video_prune_interval_minutes` 分钟（默认 60，`0`=关闭周期）在后台单线程执行；清理与视频 worker 处理 job 互斥（`activity_lock`），不会误删正在分析的视频帧；`terminate` 会等待进行中的清理结束后才关闭数据库。
+
+## schema 版本保护（v0.7.1）
+
+- 打开 `media.sqlite3` 时，`MediaStore` 在任何写 PRAGMA / DDL / 迁移 / 孤儿清理**之前**只读 `meta.schema_version`：
+  - 版本高于本插件支持的 `SCHEMA_VERSION`（当前 4）→ 抛 `SchemaTooNewError`；非整数（如 `abc`、`4.0`、空串）或负数 → 抛 `SchemaVersionError`。插件构造失败，加载失败（fail-closed）：不注册工具/钩子，不写数据库文件，不创建/修改 `archive/` 目录，也不删除任何文件。
+  - 缺 `meta` 表、缺版本行、版本 `0`～`3` → 按新库/旧库走幂等迁移（补列 + 视频表），全部成功后最后写入 `schema_version=4` 与 `schema_owner=astrbot_plugin_media_memory`；已是 4 时重开仍会幂等补齐缺失列并刷新 owner（不改数据行）。
+  - 迁移中途失败会抛错并关闭连接，旧版本号保持不变，下次打开可重试；部分幂等 DDL 可能已落盘，但不破坏旧数据。
+- 运维处置：日志出现 `schema_version=... 高于本插件支持的 4` 或「无法解析」时，**不要手工把版本号改小**，应升级插件到支持该版本的发布，或恢复使用写入该库的旧版插件/升级前备份。升级/降级前建议先备份 `media.sqlite3`、`archive/`、`video/`。
+- 说明：该保护只对包含本改动的版本生效（更早的旧代码打开未来版本库时没有这道闸门）；本版不处理 SQLite 文件损坏的隔离/恢复（不属于本次范围）。
+
 ## 已知限制
 
 - 视频只支持 B站链接与 QQ 视频附件，不支持抖音、本地路径、更早历史链接、跨会话素材。
 - 需要外部 8770 与 8765 服务才能完整使用 OCR / 视频功能。
+- 本版视频配额仅按会话，没有视频全局封顶（总占用随会话数增长）；图片全库封顶达到后新图会被拒绝，需要手动取消置顶/删除旧图释放。
+- 普通成员默认不能置顶/取消置顶/删除图片档案（可由管理员改配置放开）；历史置顶即使超过新上限也不会被自动取消。
 - 详细开发记录与设计依据见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ## 许可证

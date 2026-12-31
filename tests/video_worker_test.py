@@ -18,6 +18,7 @@ import json
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -45,7 +46,10 @@ from astrbot_plugin_media_memory.core.video_note import (  # noqa: E402
     VideoNoteResult,
     format_note_text,
 )
-from astrbot_plugin_media_memory.core.video_worker import PIPELINE_VERSION  # noqa: E402
+from astrbot_plugin_media_memory.core.video_worker import (  # noqa: E402
+    PIPELINE_VERSION,
+    VideoWorker,
+)
 from astrbot_plugin_media_memory import main as media_main  # noqa: E402
 from astrbot_plugin_media_memory.main import MediaMemoryPlugin  # noqa: E402
 
@@ -2999,6 +3003,313 @@ class VideoWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("上次的视频分析失败了", failed_text)
         self.assertIn("视频解析失败", failed_text)
         self.assertIn("不会自动重跑", failed_text)
+
+
+class VideoPruneTests(unittest.IsolatedAsyncioTestCase):
+    """AUD-011: periodic/runtime video prune, worker lock and clean shutdown."""
+
+    async def asyncSetUp(self) -> None:
+        self._roots: list[Path] = []
+        self._harnesses: list[Harness] = []
+
+    async def asyncTearDown(self) -> None:
+        for harness in reversed(self._harnesses):
+            await harness.stop()
+        for root in self._roots:
+            shutil.rmtree(root, ignore_errors=True)
+
+    async def _harness(self, **kwargs) -> Harness:
+        harness = Harness(self, **kwargs)
+        self._harnesses.append(harness)
+        return harness
+
+    @staticmethod
+    def _old_note(
+        plugin,
+        *,
+        umo: str = "umo-old",
+        age_days: float = 40.0,
+        key: str | None = None,
+    ) -> tuple[dict, dict, str]:
+        """Insert a terminal job + ready note whose timestamps are old."""
+        vs = plugin.video_store
+        old = time.time() - age_days * 86400.0
+        source_key = key or f"url:old-{umo}-{time.time_ns()}"
+        job = vs.create_job(
+            umo=umo,
+            source_kind="bilibili",
+            source_key=source_key,
+            pipeline_version=PIPELINE_VERSION,
+            now=old,
+        )
+        video_id = vs.new_video_id()
+        frames_dir = vs.video_dir / video_id / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        (frames_dir / "frame_01_1.00s.jpg").write_bytes(b"x" * 16)
+        note = vs.create_note(
+            video_id=video_id,
+            job_id=job["job_id"],
+            umo=umo,
+            source_kind="bilibili",
+            source_key=source_key,
+            pipeline_version=PIPELINE_VERSION,
+            frames=[
+                {
+                    "index": 1,
+                    "time_s": 1.0,
+                    "rel_path": f"video/{video_id}/frames/frame_01_1.00s.jpg",
+                }
+            ],
+            note_status="ready",
+            created_at=old,
+            last_used_at=old,
+        )
+        return job, note, video_id
+
+    @staticmethod
+    def _recent_note(plugin, *, umo: str, key: str, used_at: float) -> tuple[dict, dict, str]:
+        vs = plugin.video_store
+        job = vs.create_job(
+            umo=umo,
+            source_kind="bilibili",
+            source_key=key,
+            pipeline_version=PIPELINE_VERSION,
+            now=used_at,
+        )
+        video_id = vs.new_video_id()
+        note = vs.create_note(
+            video_id=video_id,
+            job_id=job["job_id"],
+            umo=umo,
+            source_kind="bilibili",
+            source_key=key,
+            pipeline_version=PIPELINE_VERSION,
+            note_status="ready",
+            created_at=used_at,
+            last_used_at=used_at,
+        )
+        return job, note, video_id
+
+    async def test_runtime_prune_removes_expired_note_without_restart(self) -> None:
+        h = await self._harness()
+        await h.start()
+        plugin = h.plugin
+        vs = plugin.video_store
+        job, note, vid = self._old_note(plugin, umo="umo-old")
+        self.assertIsNotNone(vs.get_note("umo-old", vid))
+        self.assertTrue((vs.video_dir / vid).is_dir())
+
+        result = await plugin._prune_videos_once("manual")
+        self.assertEqual(result["notes_removed"], 1)
+        self.assertEqual(result["jobs_removed"], 1)
+        self.assertEqual(result["kept_notes"], 0)
+        self.assertIsNone(vs.get_note("umo-old", vid))
+        self.assertIsNone(vs.get_job(job["job_id"]))
+        self.assertFalse((vs.video_dir / vid).exists())
+        self.assertIsNotNone(plugin._last_video_prune)
+
+    async def test_runtime_prune_enforces_per_umo_count_quota(self) -> None:
+        h = await self._harness(config={"video_max_notes": 2})
+        await h.start()
+        plugin = h.plugin
+        vs = plugin.video_store
+        now = time.time() - 100.0
+        _, first, vid1 = self._recent_note(plugin, umo="umo-q", key="url:q1", used_at=now)
+        _, second, vid2 = self._recent_note(plugin, umo="umo-q", key="url:q2", used_at=now + 1)
+        _, third, vid3 = self._recent_note(plugin, umo="umo-q", key="url:q3", used_at=now + 2)
+        _, other, vid_other = self._recent_note(
+            plugin, umo="umo-other", key="url:o1", used_at=now - 0.5
+        )
+
+        result = await plugin._prune_videos_once("manual")
+        self.assertEqual(result["notes_removed"], 1)
+        self.assertEqual(result["kept_notes"], 3)
+        self.assertIsNone(vs.get_note("umo-q", vid1))
+        self.assertIsNotNone(vs.get_note("umo-q", vid2))
+        self.assertIsNotNone(vs.get_note("umo-q", vid3))
+        # One note in another UMO is kept even though it is older than vid2/vid3.
+        self.assertIsNotNone(vs.get_note("umo-other", vid_other))
+
+    async def test_periodic_task_prunes_at_runtime_and_is_cancelled_on_terminate(self) -> None:
+        h = await self._harness(config={"video_prune_interval_minutes": 0})
+        h.plugin._video_prune_interval_s = 0.05
+        await h.start()
+        plugin = h.plugin
+        self.assertIsNotNone(plugin._last_video_prune)
+        task = plugin._video_prune_task
+        self.assertIsNotNone(task)
+        assert task is not None
+        self.assertFalse(task.done())
+        vs = plugin.video_store
+        _, note, vid = self._old_note(plugin, umo="umo-periodic")
+        self.assertIsNotNone(vs.get_note("umo-periodic", vid))
+
+        deadline = time.monotonic() + 2.0
+        while vs.get_note("umo-periodic", vid) is not None and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        self.assertIsNone(vs.get_note("umo-periodic", vid))
+        self.assertFalse((vs.video_dir / vid).exists())
+        self.assertFalse(task.done())
+
+        await h.stop()
+        self.assertTrue(task.cancelled() or task.done())
+        self.assertIsNone(plugin._video_prune_task)
+        self.assertIsNone(plugin._video_prune_executor)
+
+    async def test_startup_prune_runs_once_and_interval_zero_creates_no_task(self) -> None:
+        h = await self._harness(config={"video_prune_interval_minutes": 0})
+        plugin = h.plugin
+        _, note, vid = self._old_note(plugin, umo="umo-startup")
+        self.assertIsNotNone(plugin.video_store.get_note("umo-startup", vid))
+        await h.start()
+
+        # interval=0: startup prune still runs, no periodic task is created.
+        self.assertIsNone(plugin._video_prune_task)
+        self.assertIsNotNone(plugin._last_video_prune)
+        self.assertIsNone(plugin.video_store.get_note("umo-startup", vid))
+        self.assertFalse((plugin.video_store.video_dir / vid).exists())
+        plugin._ensure_video_prune_task()
+        self.assertIsNone(plugin._video_prune_task)
+
+        # Default interval: exactly one task, sleeping the interval first (no
+        # immediate second prune after the startup pass).
+        h2 = await self._harness()
+        await h2.start()
+        p2 = h2.plugin
+        self.assertIsNotNone(p2._video_prune_task)
+        self.assertFalse(p2._video_prune_task.done())
+        first_done = p2._last_video_prune
+        self.assertIsNotNone(first_done)
+        _, note2, vid2 = self._old_note(p2, umo="umo-wait")
+        await asyncio.sleep(0.15)
+        # Still waiting for the first 60-minute interval: not pruned yet.
+        self.assertIsNotNone(p2.video_store.get_note("umo-wait", vid2))
+        self.assertEqual(p2._last_video_prune, first_done)
+        # A manual trigger prunes immediately, proving the runtime path works.
+        result = await p2._prune_videos_once("manual")
+        self.assertEqual(result["notes_removed"], 1)
+        self.assertIsNone(p2.video_store.get_note("umo-wait", vid2))
+        self.assertGreater(p2._last_video_prune, first_done)
+
+    async def test_prune_waits_for_inflight_job_and_keeps_persisted_frames(self) -> None:
+        h = await self._harness()
+        install_success(h.transport)
+        await h.start()
+        plugin = h.plugin
+        vs = plugin.video_store
+        worker = plugin.video_worker
+        original_persist = worker._persist_frames
+        frames_written = asyncio.Event()
+        release_frames = asyncio.Event()
+
+        async def blocking_persist(video_id, frames, visual_by_index):
+            persisted = await original_persist(video_id, frames, visual_by_index)
+            frames_written.set()
+            await release_frames.wait()
+            return persisted
+
+        worker._persist_frames = blocking_persist  # type: ignore[method-assign]
+        await plugin.watch_video(FakeEvent(VIDEO_URL_MSG, umo="umo-race"), url=VIDEO_URL)
+        await asyncio.wait_for(frames_written.wait(), timeout=2.0)
+
+        # Frames are on disk but the note row does not exist yet (the exact
+        # window in which an unlocked prune would treat them as orphans).
+        self.assertIsNone(vs.latest_note("umo-race"))
+        video_dirs = [p for p in vs.video_dir.iterdir() if p.is_dir()]
+        self.assertEqual(len(video_dirs), 1)
+        frames_dir = video_dirs[0]
+        self.assertTrue(list(frames_dir.rglob("*.jpg")))
+        self.assertTrue(worker.activity_lock.locked())
+
+        prune_task = asyncio.create_task(plugin._prune_videos_once("manual"))
+        await asyncio.sleep(0.05)
+        self.assertFalse(prune_task.done())  # blocked on activity_lock
+        self.assertTrue(frames_dir.exists())  # prune has not run yet
+        self.assertIsNone(vs.latest_note("umo-race"))
+
+        release_frames.set()
+        await h.wait()
+        result = await asyncio.wait_for(prune_task, timeout=2.0)
+        self.assertEqual(result["notes_removed"], 0)
+        note = vs.latest_note("umo-race")
+        self.assertIsNotNone(note)
+        self.assertEqual(note["note_status"], "ready")
+        self.assertTrue(frames_dir.exists())
+        self.assertTrue(list(frames_dir.rglob("*.jpg")))
+
+    async def test_worker_run_holds_activity_lock_while_processing(self) -> None:
+        worker = VideoWorker(
+            store=None,
+            video_store=None,
+            cfg=SimpleNamespace(
+                video_extractor_url="http://extractor.invalid",
+                service_url="http://media.invalid",
+            ),
+        )
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_process(job_id: str) -> None:
+            self.assertEqual(job_id, "job-lock")
+            entered.set()
+            await release.wait()
+
+        worker._process = fake_process  # type: ignore[method-assign]
+        worker.submit("job-lock")
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+        self.assertTrue(worker.activity_lock.locked())
+        acquired = asyncio.Event()
+
+        async def acquire() -> None:
+            async with worker.activity_lock:
+                acquired.set()
+
+        waiter = asyncio.create_task(acquire())
+        await asyncio.sleep(0.02)
+        self.assertFalse(acquired.is_set())
+        release.set()
+        await asyncio.wait_for(waiter, timeout=1.0)
+        self.assertTrue(acquired.is_set())
+        await asyncio.wait_for(worker.join(), timeout=1.0)
+        self.assertFalse(worker.activity_lock.locked())
+        await worker.stop()
+
+    async def test_terminate_waits_for_inflight_prune_before_closing_store(self) -> None:
+        h = await self._harness()
+        await h.start()
+        plugin = h.plugin
+        vs = plugin.video_store
+        original_prune = vs.prune
+        entered = threading.Event()
+        finished = threading.Event()
+
+        def slow_prune(**kwargs):
+            entered.set()
+            try:
+                time.sleep(0.2)
+                return original_prune(**kwargs)
+            finally:
+                finished.set()
+
+        vs.prune = slow_prune  # type: ignore[method-assign]
+        prune_task = asyncio.create_task(plugin._prune_videos_once("manual"))
+        await asyncio.to_thread(entered.wait, 1.0)
+        self.assertTrue(entered.is_set())
+        elapsed = time.perf_counter()
+        await asyncio.wait_for(plugin.terminate(), timeout=2.0)
+        elapsed = time.perf_counter() - elapsed
+        h.stopped = True
+
+        # The prune thread finished before terminate returned (executor
+        # shutdown(wait=True) precedes store.close()).
+        self.assertTrue(finished.is_set())
+        self.assertGreaterEqual(elapsed, 0.15)
+        self.assertLess(elapsed, 2.0)
+        self.assertIsNone(plugin._video_prune_executor)
+        self.assertIsNone(plugin._video_prune_task)
+        result = await asyncio.wait_for(prune_task, timeout=1.0)
+        self.assertIn("kept_notes", result)
+        self.assertIn("notes_removed", result)
 
 
 if __name__ == "__main__":

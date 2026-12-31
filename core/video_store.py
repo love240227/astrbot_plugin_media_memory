@@ -6,6 +6,13 @@ older database migrates it without touching the image tables; keeping the SQL
 there lets store.py be loaded standalone by file path. Both migrations are
 additive only: no image/video rows, files or captions are rewritten.
 
+``VideoStore`` shares the ``MediaStore`` connection/lock and never checks the
+schema version itself: ``MediaStore`` is the fail-closed version gate. Note
+retention (``retention_days``) and old-job retention are global, while the
+``max_notes``/``max_notes_bytes`` quotas are enforced per UMO by ``prune``
+(each UMO's least-recently-used notes are evicted; other UMOs are never
+evicted to make room). There is no video pinning.
+
 Files live under ``data_dir/video/<video_id>/frames/`` (persistent, <=8 JPEGs)
 and ``data_dir/video_tmp/<job_id>/`` (temporary). Deletion helpers only touch
 paths resolved inside those two roots.
@@ -42,10 +49,14 @@ _JOB_UPDATE_FIELDS = {
 _NOTE_STATUSES = ("pending", "ready", "failed")
 
 def ensure_video_schema(db: sqlite3.Connection) -> None:
-    """Create the v3/v4 video tables/indexes if missing (pure additive).
+    """Create the v3/v4 video tables/indexes if missing (pure idempotent DDL).
 
     DDL is defined in ``store.py`` so ``MediaStore._create_schema`` can use it
     even when store.py is loaded standalone without the plugin package.
+
+    This helper is **not** a schema-version gate: it neither reads nor writes
+    ``meta.schema_version``. Callers must only use a connection that has
+    already passed ``MediaStore``'s version check.
     """
     db.executescript(VIDEO_SCHEMA_SQL)
 
@@ -834,7 +845,13 @@ class VideoStore:
         max_notes_bytes: int = 1024 * 1024 * 1024,
         jobs_retention_days: float = 30.0,
     ) -> dict[str, int]:
-        """TTL + global-LRU notes (no pinning), old terminal jobs, orphans."""
+        """TTL + per-UMO LRU notes (no pinning), old terminal jobs, orphans.
+
+        ``retention_days`` (by ``last_used_at``) and ``jobs_retention_days``
+        are global. ``max_notes``/``max_notes_bytes`` apply to each UMO on its
+        own: only that UMO's least-recently-used notes are evicted, never
+        another UMO's notes.
+        """
         moment = time.time() if now is None else float(now)
         cutoff = moment - float(retention_days) * 86400.0
         removed = 0
@@ -849,23 +866,32 @@ class VideoStore:
                     "created_at ASC, video_id ASC"
                 )
             ]
-            survivors: list[tuple[dict[str, Any], int]] = []
+            groups: dict[str, list[tuple[dict[str, Any], int]]] = {}
             for row in rows:
                 if float(row.get("last_used_at") or 0.0) < cutoff:
                     freed += self._note_bytes_locked(row)
                     notifications_removed += self._delete_note_locked(str(row["video_id"]))
                     removed += 1
                 else:
-                    survivors.append((row, self._note_bytes_locked(row)))
-            total = sum(weight for _row, weight in survivors)
-            while survivors and (
-                len(survivors) > int(max_notes) or total > int(max_notes_bytes)
-            ):
-                row, weight = survivors.pop(0)
-                freed += weight
-                total -= weight
-                notifications_removed += self._delete_note_locked(str(row["video_id"]))
-                removed += 1
+                    groups.setdefault(str(row.get("umo") or ""), []).append(
+                        (row, self._note_bytes_locked(row))
+                    )
+            kept_notes = 0
+            # Each group is already in global LRU order (last_used_at ASC,
+            # created_at ASC, video_id ASC), so pop(0) is that UMO's oldest.
+            for group in groups.values():
+                total = sum(weight for _row, weight in group)
+                while group and (
+                    len(group) > int(max_notes) or total > int(max_notes_bytes)
+                ):
+                    row, weight = group.pop(0)
+                    total -= weight
+                    freed += weight
+                    notifications_removed += self._delete_note_locked(
+                        str(row["video_id"])
+                    )
+                    removed += 1
+                kept_notes += len(group)
             jobs_cutoff = moment - float(jobs_retention_days) * 86400.0
             cursor = self._db.execute(
                 "DELETE FROM video_jobs WHERE status NOT IN ('queued', 'running') "
@@ -887,7 +913,7 @@ class VideoStore:
             "jobs_removed": jobs_removed,
             "notifications_removed": notifications_removed,
             "orphans_removed": orphans,
-            "kept_notes": len(survivors),
+            "kept_notes": kept_notes,
         }
 
     def cleanup_orphans(self) -> int:

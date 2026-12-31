@@ -1,7 +1,22 @@
-"""Durable, UMO-scoped image archive on SQLite + immutable files."""
+"""Durable, UMO-scoped image archive on SQLite + immutable files.
+
+Schema handling is fail-closed: before any DDL, write PRAGMA or orphan cleanup
+the existing ``meta.schema_version`` is read (read-only). A version newer than
+``SCHEMA_VERSION`` or an unparseable/negative value raises
+``SchemaTooNewError``/``SchemaVersionError`` and leaves the database file and
+``archive/`` untouched. Older/newer layouts are migrated with idempotent DDL
+only; the version/owner rows are written as the very last migration step.
+
+Quotas are enforced per UMO (``umo``); optional global caps
+(``max_total_images``/``max_total_bytes``, 0 = unlimited) only reject new
+archives and never evict across UMOs. ``store.py`` must remain importable by
+file path (the offline tests load it without the plugin package), so it has
+no package-relative imports.
+"""
 
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import sqlite3
@@ -11,7 +26,18 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 4
+SCHEMA_OWNER = "astrbot_plugin_media_memory"
 DEFAULT_UMO = "snowluma:GroupMessage:100002122"
+
+logger = logging.getLogger(__name__)
+
+
+class SchemaVersionError(RuntimeError):
+    """Schema metadata is unreadable or not allowed to be opened (fail-closed)."""
+
+
+class SchemaTooNewError(SchemaVersionError):
+    """On-disk schema_version is higher than this code's SCHEMA_VERSION."""
 
 _CAPTION_STATUSES = ("ready", "failed", "pending")
 _CAPTION_TEXT_MAX_CHARS = 1000
@@ -129,6 +155,11 @@ class MediaStore:
     Files are immutable originals under ``archive/``. The database is the
     metadata source of truth; a file without a row is an orphan and may be
     removed after a restart. No cross-UMO deduplication is performed.
+
+    ``max_images``/``max_bytes`` are per-UMO quotas (LRU eviction of that
+    UMO's oldest unpinned rows only). ``max_total_images``/``max_total_bytes``
+    (0 = unlimited) are global caps that reject new archives with
+    ``quota_full`` without deleting other UMOs' data.
     """
 
     def __init__(
@@ -138,6 +169,8 @@ class MediaStore:
         retention_days: float = 30.0,
         max_images: int = 500,
         max_bytes: int = 500 * 1024 * 1024,
+        max_total_images: int = 0,
+        max_total_bytes: int = 0,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.archive_dir = self.data_dir / "archive"
@@ -145,20 +178,90 @@ class MediaStore:
         self.retention_seconds = float(retention_days) * 86400.0
         self.max_images = int(max_images)
         self.max_bytes = int(max_bytes)
+        self.max_total_images = int(max_total_images)
+        self.max_total_bytes = int(max_total_bytes)
         self._lock = threading.RLock()
-        self.archive_dir.mkdir(parents=True, exist_ok=True)
+        # SQLite cannot create the DB file when its parent directory is
+        # missing. Creating data_dir itself is harmless on the fail-closed
+        # future-version path (the DB file already lives there); archive/ is
+        # only created after the version gate, before orphan cleanup.
+        self.data_dir.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(
             str(self.db_path), timeout=5.0, check_same_thread=False
         )
         self._db.row_factory = sqlite3.Row
-        with self._lock:
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=NORMAL")
-            self._db.execute("PRAGMA busy_timeout=5000")
-            self._create_schema()
-            self._cleanup_orphans_locked()
+        try:
+            with self._lock:
+                # Connection-level only; does not write the database file.
+                self._db.execute("PRAGMA busy_timeout=5000")
+                # Version gate: strictly read-only, before any write PRAGMA,
+                # DDL, migration, archive_dir creation or orphan cleanup.
+                disk_version, owner = self._read_schema_meta_locked()
+                if disk_version is not None and disk_version > SCHEMA_VERSION:
+                    raise SchemaTooNewError(
+                        f"media.sqlite3 的 schema_version={disk_version} 高于本插件支持的 "
+                        f"{SCHEMA_VERSION}；本插件拒绝打开且不会修改该文件。请升级插件，"
+                        "或换回写入它的版本；不要手工改小版本号。"
+                    )
+                if disk_version is not None and disk_version < 0:
+                    raise SchemaVersionError(
+                        f"media.sqlite3 的 schema_version 非法（{disk_version}）；"
+                        "拒绝打开且不修改该文件。"
+                    )
+                if owner and owner != SCHEMA_OWNER:
+                    logger.warning(
+                        "[media_memory] schema_owner=%r 不是本插件；仍按 "
+                        "schema_version=%r 校验",
+                        owner,
+                        disk_version,
+                    )
+                # Only after the gate may write-type PRAGMAs touch the file.
+                self._db.execute("PRAGMA journal_mode=WAL")
+                self._db.execute("PRAGMA synchronous=NORMAL")
+                self._create_schema(disk_version)
+                self.archive_dir.mkdir(parents=True, exist_ok=True)
+                self._cleanup_orphans_locked()
+        except BaseException:
+            try:
+                self._db.close()
+            except Exception:
+                pass
+            raise
 
-    def _create_schema(self) -> None:
+    def _read_schema_meta_locked(self) -> tuple[int | None, str]:
+        """Read ``meta.schema_version``/``schema_owner`` without writing anything.
+
+        Returns ``(None, owner)`` when the ``meta`` table or the version row is
+        missing (brand-new or very old database -> idempotent migration).
+        Raises ``SchemaVersionError`` when the stored version is not an integer.
+        """
+        table = self._db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
+        ).fetchone()
+        if table is None:
+            return None, ""
+        rows: dict[str, str] = {}
+        for row in self._db.execute(
+            "SELECT key, value FROM meta WHERE key IN ('schema_version', 'schema_owner')"
+        ):
+            value = row["value"]
+            rows[str(row["key"])] = "" if value is None else str(value)
+        owner = rows.get("schema_owner", "")
+        if "schema_version" not in rows:
+            return None, owner
+        raw = rows["schema_version"].strip()
+        try:
+            version = int(raw)
+        except (TypeError, ValueError):
+            raise SchemaVersionError(
+                f"media.sqlite3 的 schema_version 无法解析：{raw!r}；"
+                "拒绝打开且不修改该文件。"
+            ) from None
+        return version, owner
+
+    def _create_schema(self, from_version: int | None = None) -> None:
+        """Idempotent DDL/migration; version and owner are written last."""
+        _ = from_version  # documented for callers/debugging; migration is idempotent
         self._db.executescript(
             """
             CREATE TABLE IF NOT EXISTS meta (
@@ -208,10 +311,18 @@ class MediaStore:
         # or archive file is touched. The DDL lives in this module's
         # VIDEO_SCHEMA_SQL so standalone loading stays import-safe.
         self._db.executescript(VIDEO_SCHEMA_SQL)
+        # Migration succeeded as a whole: only now record the version plus
+        # ownership. A failure above leaves the old version (or its absence)
+        # in place so the next open retries the same idempotent steps.
         self._db.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (str(SCHEMA_VERSION),),
+        )
+        self._db.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_owner', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (SCHEMA_OWNER,),
         )
         self._db.commit()
 
@@ -256,6 +367,34 @@ class MediaStore:
         ).fetchone()
         return int(row["n"]), int(row["total"])
 
+    def _umo_stats_locked(self, umo: str) -> tuple[int, int]:
+        row = self._db.execute(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS total FROM images "
+            "WHERE umo = ?",
+            (umo,),
+        ).fetchone()
+        return int(row["n"]), int(row["total"])
+
+    def _distinct_umos_locked(self) -> list[str]:
+        return [
+            str(row["umo"])
+            for row in self._db.execute("SELECT DISTINCT umo FROM images ORDER BY umo")
+        ]
+
+    def _pin_counts_locked(self, umo: str) -> tuple[int, int]:
+        n_umo = int(
+            self._db.execute(
+                "SELECT COUNT(*) AS n FROM images WHERE umo = ? AND pinned = 1",
+                (umo,),
+            ).fetchone()["n"]
+        )
+        n_total = int(
+            self._db.execute(
+                "SELECT COUNT(*) AS n FROM images WHERE pinned = 1"
+            ).fetchone()["n"]
+        )
+        return n_umo, n_total
+
     def _unlink_rel(self, rel: str) -> None:
         path = (self.data_dir / rel).resolve()
         try:
@@ -281,7 +420,15 @@ class MediaStore:
             deleted += 1
         return deleted
 
-    def _oldest_unpinned(self, limit: int = 1) -> list[sqlite3.Row]:
+    def _oldest_unpinned(self, limit: int = 1, umo: str = "") -> list[sqlite3.Row]:
+        if umo:
+            return list(
+                self._db.execute(
+                    "SELECT image_id, blob_rel FROM images WHERE pinned = 0 AND umo = ? "
+                    "ORDER BY last_used_at ASC, last_seen_at ASC, image_id ASC LIMIT ?",
+                    (umo, limit),
+                )
+            )
         return list(
             self._db.execute(
                 "SELECT image_id, blob_rel FROM images WHERE pinned = 0 "
@@ -290,30 +437,77 @@ class MediaStore:
             )
         )
 
-    def _prune_expired_locked(self, now: float) -> list[str]:
+    def _prune_expired_locked(self, now: float, umo: str = "") -> list[str]:
         cutoff = now - self.retention_seconds
-        rows = list(
-            self._db.execute(
-                "SELECT image_id, blob_rel FROM images "
-                "WHERE pinned = 0 AND last_seen_at < ?",
-                (cutoff,),
+        if umo:
+            rows = list(
+                self._db.execute(
+                    "SELECT image_id, blob_rel FROM images "
+                    "WHERE pinned = 0 AND last_seen_at < ? AND umo = ?",
+                    (cutoff, umo),
+                )
             )
-        )
+        else:
+            rows = list(
+                self._db.execute(
+                    "SELECT image_id, blob_rel FROM images "
+                    "WHERE pinned = 0 AND last_seen_at < ?",
+                    (cutoff,),
+                )
+            )
         ids = [str(row["image_id"]) for row in rows]
         if ids:
             self._delete_ids_locked(ids)
         return ids
 
-    def _make_room_locked(self, now: float, add_count: int, add_bytes: int) -> bool:
-        self._prune_expired_locked(now)
-        count, total = self._stats_locked()
+    def _evict_over_quota_locked(self, umo: str, add_count: int, add_bytes: int) -> bool:
+        """Evict this UMO's oldest unpinned rows until its own quota fits.
+
+        Never touches another UMO, and never evicts pinned rows.
+        """
+        count, total = self._umo_stats_locked(umo)
         while count + add_count > self.max_images or total + add_bytes > self.max_bytes:
-            victims = self._oldest_unpinned(1)
+            victims = self._oldest_unpinned(1, umo)
             if not victims:
                 return False
             self._delete_ids_locked([str(victims[0]["image_id"])])
-            count, total = self._stats_locked()
+            count, total = self._umo_stats_locked(umo)
         return True
+
+    def _global_caps_allow_locked(self, add_count: int, add_bytes: int) -> bool:
+        if add_count <= 0 and add_bytes <= 0:
+            # Read-path/maintenance calls add nothing; caps only gate additions.
+            return True
+        if not (self.max_total_images or self.max_total_bytes):
+            return True
+        gcount, gtotal = self._stats_locked()
+        if self.max_total_images and gcount + add_count > self.max_total_images:
+            return False
+        if self.max_total_bytes and gtotal + add_bytes > self.max_total_bytes:
+            return False
+        return True
+
+    def _make_room_locked(
+        self, now: float, add_count: int, add_bytes: int, *, umo: str = ""
+    ) -> bool:
+        """Enforce TTL and per-UMO quotas; the global caps only reject.
+
+        For a concrete ``umo``: TTL cleanup (global, as before) -> global cap
+        pre-check (reject without evicting anything) -> per-UMO LRU eviction ->
+        global cap re-check. With ``umo == ""`` (``prune()``/``stats()``
+        maintenance) every UMO is brought under its own quota; the global caps
+        never evict.
+        """
+        self._prune_expired_locked(now)
+        if not umo:
+            for each_umo in self._distinct_umos_locked():
+                self._evict_over_quota_locked(each_umo, 0, 0)
+            return True
+        if not self._global_caps_allow_locked(add_count, add_bytes):
+            return False
+        if not self._evict_over_quota_locked(umo, add_count, add_bytes):
+            return False
+        return self._global_caps_allow_locked(add_count, add_bytes)
 
     def prune(self, *, now: float | None = None) -> dict[str, int]:
         moment = time.time() if now is None else float(now)
@@ -338,7 +532,7 @@ class MediaStore:
             return None
         moment = time.time() if now is None else float(now)
         with self._lock:
-            self._make_room_locked(moment, 0, 0)
+            self._make_room_locked(moment, 0, 0, umo=umo)
             row = self._db.execute(
                 "SELECT * FROM images WHERE umo = ? AND image_id = ?", (umo, image_id)
             ).fetchone()
@@ -360,7 +554,7 @@ class MediaStore:
             return None
         moment = time.time() if now is None else float(now)
         with self._lock:
-            self._make_room_locked(moment, 0, 0)
+            self._make_room_locked(moment, 0, 0, umo=umo)
             row = self._db.execute(
                 "SELECT * FROM images WHERE umo = ? ORDER BY last_seen_at DESC, rowid DESC LIMIT 1",
                 (umo,),
@@ -391,7 +585,7 @@ class MediaStore:
             args.extend((term, term, term))
         args.append(max(1, min(10, int(limit))))
         with self._lock:
-            self._make_room_locked(moment, 0, 0)
+            self._make_room_locked(moment, 0, 0, umo=umo)
             rows = self._db.execute(
                 "SELECT * FROM images WHERE umo = ? AND "
                 + " AND ".join(clauses)
@@ -426,7 +620,7 @@ class MediaStore:
         cap = min(cap, 100)
         moment = time.time() if now is None else float(now)
         with self._lock:
-            self._make_room_locked(moment, 0, 0)
+            self._make_room_locked(moment, 0, 0, umo=umo)
             rows = self._db.execute(
                 "SELECT * FROM images WHERE umo = ? "
                 "AND caption IS NOT NULL AND TRIM(caption) != '' "
@@ -481,7 +675,7 @@ class MediaStore:
                     "SELECT * FROM images WHERE umo = ? AND sha256 = ?", (umo, sha256)
                 ).fetchone()
                 return dict(fresh), "existing"
-            if not self._make_room_locked(moment, 1, len(blob)):
+            if not self._make_room_locked(moment, 1, len(blob), umo=umo):
                 return None, "quota_full"
             image_id = "img_" + secrets.token_hex(8)
             rel = f"archive/{image_id}.{ext}"
@@ -625,22 +819,55 @@ class MediaStore:
             ).fetchone()
             return _row_dict(fresh)
 
-    def pin(
+    def pin_counts(self, umo: str) -> tuple[int, int]:
+        """Read-only (pinned in this UMO, pinned in the whole store)."""
+        with self._lock:
+            return self._pin_counts_locked(umo)
+
+    def pin_checked(
         self,
         umo: str,
         image_id: str,
         *,
         note: str = "",
         now: float | None = None,
-    ) -> dict[str, Any] | None:
+        max_per_umo: int = 0,
+        max_total: int = 0,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Pin one UMO-scoped image with optional per-UMO/total limits.
+
+        Returns ``(row, reason)`` where ``reason`` is ``""`` for a newly pinned
+        row, ``"already_pinned"`` when it was pinned before (only the note is
+        updated; limits are not applied to already-pinned rows, so historical
+        pins over the limits are grandfathered), ``"not_found"``,
+        ``"pin_limit_umo"`` or ``"pin_limit_total"`` (``None`` row for the
+        latter three). ``0`` means unlimited for both limits.
+        """
         moment = time.time() if now is None else float(now)
         with self._lock:
             row = self._db.execute(
                 "SELECT * FROM images WHERE umo = ? AND image_id = ?", (umo, image_id)
             ).fetchone()
             if row is None:
-                return None
+                return None, "not_found"
             clean_note = str(note or "").strip()[:500]
+            if int(row["pinned"] or 0) == 1:
+                if clean_note:
+                    self._db.execute(
+                        "UPDATE images SET user_note = ? WHERE umo = ? AND image_id = ?",
+                        (clean_note, umo, image_id),
+                    )
+                    self._db.commit()
+                fresh = self._db.execute(
+                    "SELECT * FROM images WHERE umo = ? AND image_id = ?",
+                    (umo, image_id),
+                ).fetchone()
+                return _row_dict(fresh), "already_pinned"
+            n_umo, n_total = self._pin_counts_locked(umo)
+            if int(max_per_umo) > 0 and n_umo >= int(max_per_umo):
+                return None, "pin_limit_umo"
+            if int(max_total) > 0 and n_total >= int(max_total):
+                return None, "pin_limit_total"
             self._db.execute(
                 "UPDATE images SET pinned = 1, pinned_at = COALESCE(pinned_at, ?), "
                 "user_note = CASE WHEN ? <> '' THEN ? ELSE user_note END "
@@ -651,7 +878,51 @@ class MediaStore:
             fresh = self._db.execute(
                 "SELECT * FROM images WHERE umo = ? AND image_id = ?", (umo, image_id)
             ).fetchone()
-            return _row_dict(fresh)
+            return _row_dict(fresh), ""
+
+    def pin(
+        self,
+        umo: str,
+        image_id: str,
+        *,
+        note: str = "",
+        now: float | None = None,
+        max_per_umo: int = 0,
+        max_total: int = 0,
+    ) -> dict[str, Any] | None:
+        """Compatibility wrapper around ``pin_checked`` returning only the row."""
+        row, _reason = self.pin_checked(
+            umo,
+            image_id,
+            note=note,
+            now=now,
+            max_per_umo=max_per_umo,
+            max_total=max_total,
+        )
+        return row
+
+    def unpin(self, umo: str, image_id: str) -> dict[str, Any] | None:
+        """Clear the pin flag while keeping ``user_note``; idempotent."""
+        if not umo or not image_id:
+            return None
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM images WHERE umo = ? AND image_id = ?", (umo, image_id)
+            ).fetchone()
+            if row is None:
+                return None
+            if int(row["pinned"] or 0):
+                self._db.execute(
+                    "UPDATE images SET pinned = 0, pinned_at = NULL "
+                    "WHERE umo = ? AND image_id = ?",
+                    (umo, image_id),
+                )
+                self._db.commit()
+                row = self._db.execute(
+                    "SELECT * FROM images WHERE umo = ? AND image_id = ?",
+                    (umo, image_id),
+                ).fetchone()
+            return _row_dict(row)
 
     def delete_image(
         self, umo: str, image_id: str, *, now: float | None = None
@@ -670,7 +941,13 @@ class MediaStore:
     def stats(self, umo: str = "", *, now: float | None = None) -> dict[str, int]:
         moment = time.time() if now is None else float(now)
         with self._lock:
-            self._make_room_locked(moment, 0, 0)
+            self._make_room_locked(moment, 0, 0, umo=umo)
+            total_n, total_bytes = self._stats_locked()
+            pinned_total = int(
+                self._db.execute(
+                    "SELECT COUNT(*) AS n FROM images WHERE pinned = 1"
+                ).fetchone()["n"]
+            )
             if umo:
                 row = self._db.execute(
                     "SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS total, "
@@ -678,14 +955,18 @@ class MediaStore:
                     "FROM images WHERE umo = ?",
                     (umo,),
                 ).fetchone()
+                images = int(row["n"])
+                total = int(row["total"])
+                pinned = int(row["pinned"])
             else:
-                row = self._db.execute(
-                    "SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS total, "
-                    "COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0) AS pinned "
-                    "FROM images"
-                ).fetchone()
+                images = total_n
+                total = total_bytes
+                pinned = pinned_total
             return {
-                "images": int(row["n"]),
-                "bytes": int(row["total"]),
-                "pinned": int(row["pinned"]),
+                "images": images,
+                "bytes": total,
+                "pinned": pinned,
+                "images_total": total_n,
+                "bytes_total": total_bytes,
+                "pinned_total": pinned_total,
             }

@@ -1,4 +1,4 @@
-"""按需媒体记忆 v0.7.0：图片档案 + 视频笔记（拉取 + 完成后自动通知）。
+"""按需媒体记忆 v0.7.1：图片档案 + 视频笔记（拉取 + 完成后自动通知）。
 
 本版只做图片闭环，故意不改全局图片尺寸、不挂 on_message、不主动说话：
 - 在 on_llm_request 时从事件原始消息链拿 PreProcess 后的原图并复制归档，绝不从 req.image_urls 倒推原件。
@@ -56,12 +56,32 @@ v0.7.0 视频完成自动通知（仍只改本插件）：
   并改写 job.source_url，worker _prepare_qq 识别已暂存副本、复核大小/sha256。
 - chat_tuning / memory_growth / link_parse 对 AgentWakeupEvent 的记账豁免
   不在本步修改范围。
+
+v0.7.1 审计加固（AUD-009 / AUD-005 / AUD-011，只改本插件）：
+- 图片配额按 UMO：max_images/max_images_mb（默认 500 张/500MB）只约束本会话，
+  淘汰只清本会话最久未用的未置顶图；另有全局封顶 max_total_images/max_total_mb
+  （默认 2000 张/2000MB，0=不限）只在新增归档时检查、超限返回 quota_full，
+  绝不跨会话淘汰（先全局预检→同 UMO 淘汰→全局复核）。
+- remember_image 扩展 action=pin|unpin|delete（缺省 pin，旧调用兼容）；默认仅
+  管理员可置顶/取消置顶/删除（pin_admin_only / image_delete_admin_only=true，
+  可配置放开）；新增置顶受 pin_max_per_umo=50 / pin_max_total=200 限制
+  （0=不限，历史置顶保留只限新增）；unpin 清 pinned/pinned_at、保留 user_note。
+- 视频笔记配额 per-UMO（video_max_notes=200 / video_max_notes_mb=1024 每会话，
+  不跨会话淘汰，本版无视频全局封顶）；启动清理一次 + 每
+  video_prune_interval_minutes=60 分钟（0=仅启动）周期清理，均在单线程
+  executor 执行并与 VideoWorker.activity_lock 互斥；terminate 取消任务、
+  shutdown(wait=True) 后才 close store。
+- MediaStore 打开前只读 meta.schema_version 做 fail-closed 闸门：> SCHEMA_VERSION(4)
+  抛 SchemaTooNewError，非整数/负数抛 SchemaVersionError，关闭连接且不写文件、
+  不清理 archive/（插件加载失败即不启用）；<4/缺表缺行按幂等迁移补齐，全部
+  DDL 成功后最后写 schema_version=4 与 schema_owner；不处理 SQLite 损坏。
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import json
 import shutil
@@ -127,7 +147,7 @@ from .core.video_worker import (
     describe_video_error,
 )
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 PLUGIN_DIR = Path(__file__).resolve().parent
 DATA_DIR = PLUGIN_DIR.parent.parent / "plugin_data" / PLUGIN_DIR.name
 _TURN_KEY = "_media_memory_turn_v1"
@@ -200,7 +220,10 @@ def _as_bool(value: Any) -> bool:
 def _error_reason(code: str) -> str:
     labels = {
         "umo_empty": "没有会话标识，不能存取图片档案",
-        "quota_full": "图片档案配额被置顶的图占满，没有空间自动保存这张图；可以继续看原图",
+        "quota_full": "图片档案配额已满（本会话或全局上限），没有空间自动保存这张图；可以取消置顶/删除旧图后重试，或继续看原图",
+        "pin_limit_umo": "本会话置顶图片已达上限，不能再新增置顶；可以先取消一些置顶再试（已置顶的旧图不受影响）",
+        "pin_limit_total": "全库置顶图片已达上限，不能再新增置顶；可以先取消一些置顶或删除旧置顶图再试",
+        "not_found": "当前会话里找不到这个 image_id 的图片（不跨会话查找）",
         "archive_write_failed": "原始图片没能写入档案",
         "archive_db_failed": "图片索引没能写入",
         "blob_missing": "原始图片文件缺失",
@@ -236,6 +259,8 @@ class MediaMemoryPlugin(Star):
             retention_days=self.cfg.retention_days,
             max_images=self.cfg.max_images,
             max_bytes=self.cfg.max_images_bytes,
+            max_total_images=self.cfg.max_total_images,
+            max_total_bytes=self.cfg.max_total_bytes,
         )
         self.ocr = ocr_client or OcrClient(
             self.cfg.service_url, timeout=self.cfg.ocr_timeout_seconds
@@ -267,6 +292,10 @@ class MediaMemoryPlugin(Star):
             ttl_seconds=self.cfg.video_pending_ttl_s,
             max_entries=self.cfg.video_pending_max,
         )
+        self._video_prune_task: asyncio.Task | None = None
+        self._video_prune_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._video_prune_interval_s = float(self.cfg.video_prune_interval_minutes) * 60.0
+        self._last_video_prune: float | None = None
 
     # ── 视频完成自动通知：单消费者 notifier（at-most-once 入队） ──────────────
 
@@ -407,19 +436,99 @@ class MediaMemoryPlugin(Star):
                 f"reason=internal type={type(exc).__name__}"
             )
 
+    async def _prune_videos_once(self, trigger: str = "manual") -> dict[str, int]:
+        """Run ``video_store.prune`` in a single background thread.
+
+        Serialized with the worker via ``VideoWorker.activity_lock`` so a prune
+        can never race with an in-flight job (frame persist -> create_note).
+        Only aggregate counts/byte totals are logged, never video ids or text.
+        """
+        async with self.video_worker.activity_lock:
+            if self._video_prune_executor is None:
+                self._video_prune_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="mm-video-prune"
+                )
+            loop = asyncio.get_running_loop()
+            params = {
+                "now": time.time(),
+                "retention_days": self.cfg.video_retention_days,
+                "max_notes": self.cfg.video_max_notes,
+                "max_notes_bytes": self.cfg.video_max_notes_bytes,
+                "jobs_retention_days": self.cfg.video_jobs_retention_days,
+            }
+            result = await loop.run_in_executor(
+                self._video_prune_executor,
+                lambda: self.video_store.prune(**params),
+            )
+        self._last_video_prune = time.monotonic()
+        changed = any(
+            result.get(key)
+            for key in (
+                "notes_removed",
+                "jobs_removed",
+                "notifications_removed",
+                "orphans_removed",
+            )
+        )
+        if trigger != "periodic" or changed:
+            logger.info(
+                f"[media_memory] video_prune trigger={trigger} "
+                f"notes_removed={result.get('notes_removed', 0)} "
+                f"jobs_removed={result.get('jobs_removed', 0)} "
+                f"notifications_removed={result.get('notifications_removed', 0)} "
+                f"orphans_removed={result.get('orphans_removed', 0)} "
+                f"freed_bytes={result.get('freed_bytes', 0)} "
+                f"kept_notes={result.get('kept_notes', 0)}"
+            )
+        return result
+
+    async def _video_prune_loop(self) -> None:
+        while True:
+            interval = float(self._video_prune_interval_s)
+            if interval <= 0:
+                return
+            await asyncio.sleep(interval)
+            try:
+                await self._prune_videos_once(trigger="periodic")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                logger.warning(
+                    f"[media_memory] video_prune trigger=periodic status=failed "
+                    f"type={type(exc).__name__}"
+                )
+
+    def _ensure_video_prune_task(self) -> None:
+        if self._video_prune_interval_s > 0 and (
+            self._video_prune_task is None or self._video_prune_task.done()
+        ):
+            self._video_prune_task = asyncio.create_task(
+                self._video_prune_loop(), name="media_memory_video_prune"
+            )
+
     async def initialize(self) -> None:
         pruned = self.store.prune()
         # Video recovery is local-only: mark non-terminal jobs interrupted, drop
         # all temporary files, enforce note/job retention + orphan cleanup.
         interrupted = self.video_store.recover_interrupted()
         tmp_removed = self.video_store.clear_video_tmp()
-        video_pruned = self.video_store.prune(
-            now=time.time(),
-            retention_days=self.cfg.video_retention_days,
-            max_notes=self.cfg.video_max_notes,
-            max_notes_bytes=self.cfg.video_max_notes_bytes,
-            jobs_retention_days=self.cfg.video_jobs_retention_days,
-        )
+        try:
+            video_pruned = await self._prune_videos_once(trigger="startup")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - cleanup failure never blocks startup
+            logger.warning(
+                f"[media_memory] video_prune trigger=startup status=failed "
+                f"type={type(exc).__name__}"
+            )
+            video_pruned = {
+                "notes_removed": 0,
+                "freed_bytes": 0,
+                "jobs_removed": 0,
+                "notifications_removed": 0,
+                "orphans_removed": 0,
+                "kept_notes": 0,
+            }
         suppressed_notify = 0
         try:
             # A previous process may have left pending outbox rows. Never
@@ -439,6 +548,9 @@ class MediaMemoryPlugin(Star):
                 self.video_worker.start()
             except RuntimeError:
                 pass
+        # Runtime cleanup runs even when video_enabled=false (old data is still
+        # pruned); interval 0 keeps the old "startup cleanup only" behaviour.
+        self._ensure_video_prune_task()
         logger.info(
             f"[media_memory] v{__version__} 已加载：图片档案在 {self.store.data_dir}；"
             f"本次清理 {pruned['removed']} 条；OCR={self.cfg.service_url}；"
@@ -453,10 +565,30 @@ class MediaMemoryPlugin(Star):
         )
 
     async def terminate(self) -> None:
+        # Stop the periodic prune task first. If a prune thread is in flight,
+        # cancelling only stops awaiting its result; shutdown(wait=True) below
+        # waits for that thread before store.close() so no background thread
+        # touches the closed SQLite connection.
+        prune_task = self._video_prune_task
+        self._video_prune_task = None
+        if prune_task is not None:
+            if not prune_task.done():
+                prune_task.cancel()
+            try:
+                await prune_task
+            except (asyncio.CancelledError, Exception):
+                pass
         try:
             await self.video_worker.stop()
         except Exception:  # noqa: BLE001 - shutdown must still close caption/store
             pass
+        prune_executor = self._video_prune_executor
+        self._video_prune_executor = None
+        if prune_executor is not None:
+            try:
+                await asyncio.to_thread(prune_executor.shutdown, wait=True)
+            except Exception:  # noqa: BLE001 - shutdown must still close the store
+                pass
         notify_task = self._notify_task
         self._notify_task = None
         if notify_task is not None:
@@ -1588,32 +1720,84 @@ class MediaMemoryPlugin(Star):
         event: AstrMessageEvent,
         image_id: str = "",
         user_note: str = "",
+        action: str = "",
     ) -> str:
-        """当且仅当用户明确说「记住这张图/把这张图留着」时，把这张图置顶，不随 30 天到期自动清理。
+        """当用户明确说「记住这张图/把这张图留着」时置顶；用户明确要求取消置顶/删除时也在这里操作（action=unpin/delete）。
 
-        普通发图、问答、觉得重要都不算用户要求长期保存，不要擅自置顶。
+        普通发图、问答、觉得重要都不算用户要求长期保存或删除，不要擅自置顶、取消置顶或删除。
+        置顶/取消置顶默认仅管理员可以操作（配置 pin_admin_only）；删除默认仅管理员可以操作
+        （配置 image_delete_admin_only）；被拒时如实告诉用户，不要重试或绕过。
         置顶仍只存在于当前会话的图片档案里，不是人格长期记忆，不会自动写进 memory_growth。
-        用户明确说要删图时不在这里操作，应请管理员处理。
 
         Args:
-            image_id(string): 要置顶的图片 ID；留空取本轮当前图/本会话最近归档图。
+            image_id(string): 要操作的图片 ID；留空取本轮当前图/本会话最近归档图。
             user_note(string): 只填用户为这张图明确说过的说明/原话（例如「记住这张数独的初始盘面」），
-                不要填你自己猜测的图片内容；没有就留空。最多 500 字。
+                不要填你自己猜测的图片内容；没有就留空。最多 500 字。仅置顶时更新备注。
+            action(string): 省略或 pin = 置顶（默认）；unpin = 取消置顶；delete = 删除本会话这张图的档案与归档原图。只在用户明确要求取消置顶/删除时填对应值。
         """
         if not self.cfg.enabled:
             return "图片媒体档案当前已关闭。"
+        act = str(action or "pin").strip().lower()
+        if act not in ("pin", "unpin", "delete"):
+            return "action 只能是 pin / unpin / delete；不确定就不传（默认置顶）。"
+        try:
+            is_admin = bool(event.is_admin())
+        except Exception:  # noqa: BLE001 - unknown event surface is not admin
+            is_admin = False
+        if act in ("pin", "unpin") and self.cfg.pin_admin_only and not is_admin:
+            return (
+                "置顶/取消置顶目前只有管理员可以做（配置 pin_admin_only=true）；"
+                "请让管理员来操作，不要反复重试。"
+            )
+        if act == "delete" and self.cfg.image_delete_admin_only and not is_admin:
+            return (
+                "删除图片档案目前只有管理员可以做（配置 image_delete_admin_only=true）；"
+                "请让管理员来操作。"
+            )
         umo = self._umo(event)
         record, reason = self._resolve_single(event, umo, image_id)
         if record is None:
             return self._selection_error(reason)
-        pinned = self.store.pin(
-            umo, record["image_id"], note=str(user_note or "").strip()[:500]
-        )
-        if pinned is None:
+        if act == "pin":
+            row, why = self.store.pin_checked(
+                umo,
+                record["image_id"],
+                note=str(user_note or "").strip()[:500],
+                now=None,
+                max_per_umo=self.cfg.pin_max_per_umo,
+                max_total=self.cfg.pin_max_total,
+            )
+            if row is None:
+                return {
+                    "pin_limit_umo": _error_reason("pin_limit_umo"),
+                    "pin_limit_total": _error_reason("pin_limit_total"),
+                    "not_found": _error_reason("not_found"),
+                }.get(why, "置顶失败")
+            if why == "already_pinned":
+                return (
+                    f"image_id={row['image_id']} 之前已经置顶了；备注已按这次内容更新"
+                    "（没有填写就保留原备注）。"
+                )
+            n_umo, _n_total = self.store.pin_counts(umo)
+            return (
+                f"已把 image_id={row['image_id']} 置顶（本会话置顶 {n_umo}/"
+                f"{self.cfg.pin_max_per_umo or '不限'}）。直到你要求取消置顶/删除或管理员清理前，"
+                "不会因 30 天到期自动删除；仍只在本会话图片档案里，不是人格记忆。"
+            )
+        if act == "unpin":
+            row = self.store.unpin(umo, record["image_id"])
+            if row is None:
+                return _error_reason("not_found")
+            return (
+                f"已取消 image_id={row['image_id']} 的置顶；"
+                "之后会按 30 天/配额规则正常清理。"
+            )
+        ok = self.store.delete_image(umo, record["image_id"])
+        if not ok:
             return _error_reason("not_found")
         return (
-            f"已把 image_id={pinned['image_id']} 置顶，直到你要求删除或管理员清理前，"
-            "不会因 30 天到期自动删除。它仍只在当前会话的图片档案里，不是人格记忆。"
+            f"已删除 image_id={record['image_id']} 的本插件档案记录和归档原图；"
+            "不会删除 AstrBot 事件库、QQ 或大模型服务方的副本。"
         )
 
 # ── 视频闭环（P3；v0.7.0 起支持完成后自动通知）：提交 / 读取视频笔记 ──────────

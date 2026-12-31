@@ -103,11 +103,13 @@ class FakeEvent:
         umo: str = "snowluma:FriendMessage:10001",
         message_id: str = "m-current",
         sender_id: str = "10001",
+        role: str = "member",
     ) -> None:
         self._messages = list(messages or [])
         self.unified_msg_origin = umo
         self.message_obj = SimpleNamespace(message_id=message_id)
         self._sender_id = sender_id
+        self.role = role
         self.extras: dict = {}
         self.message_str = ""
 
@@ -116,6 +118,9 @@ class FakeEvent:
 
     def get_sender_id(self) -> str:
         return self._sender_id
+
+    def is_admin(self) -> bool:
+        return self.role == "admin"
 
     def get_extra(self, key: str, default=None):
         return self.extras.get(key, default)
@@ -290,12 +295,37 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.terminate()
         shutil.rmtree(self.root, ignore_errors=True)
 
-    async def _event(self, images: list[Path] | None = None, *, umo: str = "umo-a"):
+    async def _event(
+        self,
+        images: list[Path] | None = None,
+        *,
+        umo: str = "umo-a",
+        role: str = "member",
+    ):
         components = [image_component(path) for path in (images or [])]
-        event = FakeEvent(components, umo=umo)
+        event = FakeEvent(components, umo=umo, role=role)
         req = SimpleNamespace(extra_user_content_parts=[], image_urls=[])
         await self.plugin.archive_triggered_images(event, req)
         return event, req
+
+    async def _new_plugin(self, **overrides) -> MediaMemoryPlugin:
+        """Replace self.plugin with an isolated data dir + config overrides."""
+        await self.plugin.terminate()
+        config = {
+            "enabled": True,
+            "max_zoom_per_turn": 2,
+            "recall_candidates": 3,
+            "max_tool_image_mb": 2,
+            "max_preview_pixels": 1_500_000,
+        }
+        config.update(overrides)
+        self.plugin = MediaMemoryPlugin(
+            None,
+            config,
+            data_dir=self.root / f"plugin-data-{time.time_ns()}",
+            ocr_client=self.ocr,
+        )
+        return self.plugin
 
     async def _wait_caption_jobs(self, timeout: float = 2.0) -> None:
         deadline = time.monotonic() + timeout
@@ -416,7 +446,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_remember_pins_and_ttl_cleanup_keeps_it(self) -> None:
         event, _ = await self._event([self.source])
         record = self.plugin.store.latest("umo-a")
-        message = await self.plugin.remember_image(event, user_note="这张以后还要看")
+        admin = FakeEvent([], umo="umo-a", role="admin")
+        message = await self.plugin.remember_image(admin, user_note="这张以后还要看")
         self.assertIn("已把", message)
         pinned = self.plugin.store.get("umo-a", record["image_id"])
         self.assertEqual(pinned["pinned"], 1)
@@ -426,6 +457,216 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.plugin.store.get("umo-a", record["image_id"], now=future))
         found = self.plugin.store.search("umo-a", "以后还要看", now=future)
         self.assertEqual(found[0]["image_id"], record["image_id"])
+
+    async def test_remember_image_action_permissions_for_pin_and_unpin(self) -> None:
+        await self._event([self.source])
+        record = self.plugin.store.latest("umo-a")
+        member = FakeEvent([], umo="umo-a", role="member")
+        admin = FakeEvent([], umo="umo-a", role="admin")
+
+        # Default pin_admin_only=true: member pin is rejected, data unchanged.
+        denied = await self.plugin.remember_image(member, image_id=record["image_id"])
+        self.assertIn("只有管理员", denied)
+        self.assertEqual(self.plugin.store.get("umo-a", record["image_id"])["pinned"], 0)
+        # Pin is validated before permission: the event role is what matters.
+        self.assertFalse(FakeEvent([], role="member").is_admin())
+        self.assertTrue(FakeEvent([], role="admin").is_admin())
+
+        pinned_msg = await self.plugin.remember_image(
+            admin, image_id=record["image_id"], user_note="管理员置顶"
+        )
+        self.assertIn("已把", pinned_msg)
+        self.assertIn("1/50", pinned_msg)
+        row = self.plugin.store.get("umo-a", record["image_id"])
+        self.assertEqual(row["pinned"], 1)
+        self.assertEqual(row["user_note"], "管理员置顶")
+
+        # Re-pinning an already pinned image only updates the note.
+        again = await self.plugin.remember_image(
+            admin, image_id=record["image_id"], user_note="补充备注"
+        )
+        self.assertIn("之前已经置顶", again)
+        row = self.plugin.store.get("umo-a", record["image_id"])
+        self.assertEqual(row["pinned"], 1)
+        self.assertEqual(row["user_note"], "补充备注")
+        # Empty note on re-pin keeps the previous note.
+        again_empty = await self.plugin.remember_image(admin, image_id=record["image_id"])
+        self.assertIn("之前已经置顶", again_empty)
+        self.assertEqual(
+            self.plugin.store.get("umo-a", record["image_id"])["user_note"], "补充备注"
+        )
+
+        # Member cannot unpin while pin_admin_only=true.
+        denied_unpin = await self.plugin.remember_image(
+            member, image_id=record["image_id"], action="unpin"
+        )
+        self.assertIn("只有管理员", denied_unpin)
+        self.assertEqual(self.plugin.store.get("umo-a", record["image_id"])["pinned"], 1)
+
+        # Admin unpin keeps the user note and clears pinned_at.
+        unpinned_msg = await self.plugin.remember_image(
+            admin, image_id=record["image_id"], action="unpin"
+        )
+        self.assertIn("已取消", unpinned_msg)
+        row = self.plugin.store.get("umo-a", record["image_id"])
+        self.assertEqual(row["pinned"], 0)
+        self.assertIsNone(row["pinned_at"])
+        self.assertEqual(row["user_note"], "补充备注")
+        self.assertIn("找不到", await self.plugin.remember_image(admin, image_id="img_missing", action="unpin"))
+
+        # pin_admin_only=false: members can pin and unpin (limits still apply).
+        await self._new_plugin(pin_admin_only=False)
+        await self._event([self.source])
+        record2 = self.plugin.store.latest("umo-a")
+        member2 = FakeEvent([], umo="umo-a", role="member")
+        ok_pin = await self.plugin.remember_image(
+            member2, image_id=record2["image_id"], user_note="成员置顶"
+        )
+        self.assertIn("已把", ok_pin)
+        self.assertEqual(self.plugin.store.get("umo-a", record2["image_id"])["pinned"], 1)
+        ok_unpin = await self.plugin.remember_image(
+            member2, image_id=record2["image_id"], action="unpin"
+        )
+        self.assertIn("已取消", ok_unpin)
+        self.assertEqual(self.plugin.store.get("umo-a", record2["image_id"])["pinned"], 0)
+
+    async def test_remember_image_pin_limits_and_release_after_unpin(self) -> None:
+        await self._new_plugin(pin_max_per_umo=1, pin_max_total=1)
+        other = self.root / "other-limit.png"
+        other.write_bytes(image_bytes((30, 30), "red"))
+        e1, _ = await self._event([self.source])
+        id1 = e1.get_extra("_media_memory_turn_v1")["ids"][0]
+        e2, _ = await self._event([other])
+        id2 = e2.get_extra("_media_memory_turn_v1")["ids"][0]
+        admin = FakeEvent([], umo="umo-a", role="admin")
+
+        first = await self.plugin.remember_image(admin, image_id=id1)
+        self.assertIn("已把", first)
+        self.assertIn("1/1", first)
+        blocked = await self.plugin.remember_image(admin, image_id=id2)
+        self.assertIn("置顶图片已达上限", blocked)
+        self.assertEqual(self.plugin.store.get("umo-a", id1)["pinned"], 1)
+        self.assertEqual(self.plugin.store.get("umo-a", id2)["pinned"], 0)
+
+        unpinned = await self.plugin.remember_image(admin, image_id=id1, action="unpin")
+        self.assertIn("已取消", unpinned)
+        second = await self.plugin.remember_image(admin, image_id=id2)
+        self.assertIn("已把", second)
+        self.assertEqual(self.plugin.store.get("umo-a", id2)["pinned"], 1)
+        self.assertEqual(self.plugin.store.get("umo-a", id1)["pinned"], 0)
+
+        # Total pin limit across UMOs: one pinned in umo-a blocks umo-b.
+        await self._new_plugin(pin_max_per_umo=50, pin_max_total=1)
+        ea, _ = await self._event([self.source], umo="umo-a")
+        ida = ea.get_extra("_media_memory_turn_v1")["ids"][0]
+        eb, _ = await self._event([self.source], umo="umo-b")
+        idb = eb.get_extra("_media_memory_turn_v1")["ids"][0]
+        self.assertIn("已把", await self.plugin.remember_image(FakeEvent([], umo="umo-a", role="admin"), image_id=ida))
+        blocked_total = await self.plugin.remember_image(
+            FakeEvent([], umo="umo-b", role="admin"), image_id=idb
+        )
+        self.assertIn("全库置顶图片已达上限", blocked_total)
+        self.assertEqual(self.plugin.store.get("umo-b", idb)["pinned"], 0)
+        self.assertEqual(self.plugin.store.pin_counts("umo-b"), (0, 1))
+
+    async def test_remember_image_delete_permissions_and_quota_release(self) -> None:
+        await self._new_plugin(max_images=2, pin_admin_only=False)
+        second = self.root / "second.png"
+        second.write_bytes(image_bytes((40, 40), "blue"))
+        third = self.root / "third.png"
+        third.write_bytes(image_bytes((50, 50), "green"))
+        e1, _ = await self._event([self.source])
+        id1 = e1.get_extra("_media_memory_turn_v1")["ids"][0]
+        e2, _ = await self._event([second])
+        id2 = e2.get_extra("_media_memory_turn_v1")["ids"][0]
+        member = FakeEvent([], umo="umo-a", role="member")
+        admin = FakeEvent([], umo="umo-a", role="admin")
+
+        # Member may pin here (pin_admin_only=false) but not delete (default).
+        self.assertIn("已把", await self.plugin.remember_image(member, image_id=id1))
+        self.assertIn("已把", await self.plugin.remember_image(member, image_id=id2))
+        self.assertEqual(self.plugin.store.pin_counts("umo-a"), (2, 2))
+        denied = await self.plugin.remember_image(member, image_id=id1, action="delete")
+        self.assertIn("删除图片档案目前只有管理员", denied)
+        self.assertEqual(self.plugin.store.stats("umo-a")["images"], 2)
+        rec1 = self.plugin.store.get("umo-a", id1)
+        self.assertTrue((self.plugin.store.data_dir / rec1["blob_rel"]).is_file())
+
+        # Both pinned and max_images=2: a third image cannot be archived.
+        e3, _ = await self._event([third])
+        self.assertEqual(e3.get_extra("_media_memory_turn_v1")["ids"], [])
+        self.assertEqual(self.plugin.store.stats("umo-a")["images"], 2)
+
+        # Unpin the first -> pinned count drops (image row still uses quota).
+        self.assertIn("已取消", await self.plugin.remember_image(admin, image_id=id1, action="unpin"))
+        self.assertEqual(self.plugin.store.pin_counts("umo-a"), (1, 1))
+        rec2 = self.plugin.store.get("umo-a", id2)
+        file2 = self.plugin.store.data_dir / rec2["blob_rel"]
+        self.assertTrue(file2.is_file())
+
+        # Admin delete removes the row + archived file and releases the counts.
+        self.assertIn("已删除", await self.plugin.remember_image(admin, image_id=id2, action="delete"))
+        self.assertIsNone(self.plugin.store.get("umo-a", id2))
+        self.assertFalse(file2.exists())
+        self.assertEqual(self.plugin.store.pin_counts("umo-a"), (0, 0))
+        stats = self.plugin.store.stats("umo-a")
+        self.assertEqual((stats["images"], stats["pinned"]), (1, 0))
+
+        # Missing image id -> not_found message.
+        missing = await self.plugin.remember_image(admin, image_id="img_missing", action="delete")
+        self.assertIn("找不到", missing)
+
+        # The freed quota slot allows archiving the third image again.
+        e4, _ = await self._event([third])
+        self.assertEqual(len(e4.get_extra("_media_memory_turn_v1")["ids"]), 1)
+        self.assertEqual(self.plugin.store.stats("umo-a")["images"], 2)
+
+        # image_delete_admin_only=false lets a member delete its own UMO's image.
+        await self._new_plugin(image_delete_admin_only=False)
+        e5, _ = await self._event([self.source])
+        id5 = e5.get_extra("_media_memory_turn_v1")["ids"][0]
+        rec5 = self.plugin.store.get("umo-a", id5)
+        file5 = self.plugin.store.data_dir / rec5["blob_rel"]
+        member5 = FakeEvent([], umo="umo-a", role="member")
+        deleted = await self.plugin.remember_image(member5, image_id=id5, action="delete")
+        self.assertIn("已删除", deleted)
+        self.assertIsNone(self.plugin.store.get("umo-a", id5))
+        self.assertFalse(file5.exists())
+
+    async def test_remember_image_invalid_action_and_default_pin_compat(self) -> None:
+        await self._event([self.source])
+        record = self.plugin.store.latest("umo-a")
+        admin = FakeEvent([], umo="umo-a", role="admin")
+
+        bad = await self.plugin.remember_image(admin, image_id=record["image_id"], action="remove")
+        self.assertIn("action 只能是 pin / unpin / delete", bad)
+        self.assertEqual(self.plugin.store.get("umo-a", record["image_id"])["pinned"], 0)
+        # Invalid action is rejected before any lookup/permission/data change.
+        bad2 = await self.plugin.remember_image(
+            FakeEvent([], umo="umo-z", role="member"), action="delete_all"
+        )
+        self.assertIn("action 只能是 pin / unpin / delete", bad2)
+
+        # action="" (default) == pin, backward compatible with old calls.
+        ok = await self.plugin.remember_image(
+            admin, image_id=record["image_id"], user_note="兼容默认", action=""
+        )
+        self.assertIn("已把", ok)
+        row = self.plugin.store.get("umo-a", record["image_id"])
+        self.assertEqual(row["pinned"], 1)
+        self.assertEqual(row["user_note"], "兼容默认")
+
+        # Whitespace/case-insensitive unpin.
+        unpinned = await self.plugin.remember_image(
+            admin, image_id=record["image_id"], action=" UnPin "
+        )
+        self.assertIn("已取消", unpinned)
+        self.assertEqual(self.plugin.store.get("umo-a", record["image_id"])["pinned"], 0)
+
+        # No image_id / no action (old call shape) still pins the recent image.
+        ok2 = await self.plugin.remember_image(admin)
+        self.assertIn("已把", ok2)
+        self.assertEqual(self.plugin.store.get("umo-a", record["image_id"])["pinned"], 1)
 
     async def test_disabled_tools_do_nothing(self) -> None:
         await self.plugin.terminate()
