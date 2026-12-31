@@ -1,4 +1,4 @@
-"""按需媒体记忆 v0.7.0：图片档案 + 视频笔记（拉取 + 完成后自动通知）。
+"""按需媒体记忆 v0.7.1：图片档案 + 视频笔记（拉取 + 完成后自动通知）。
 
 本版只做图片闭环，故意不改全局图片尺寸、不挂 on_message、不主动说话：
 - 在 on_llm_request 时从事件原始消息链拿 PreProcess 后的原图并复制归档，绝不从 req.image_urls 倒推原件。
@@ -56,6 +56,25 @@ v0.7.0 视频完成自动通知（仍只改本插件）：
   并改写 job.source_url，worker _prepare_qq 识别已暂存副本、复核大小/sha256。
 - chat_tuning / memory_growth / link_parse 对 AgentWakeupEvent 的记账豁免
   不在本步修改范围。
+
+v0.7.1 审计加固（AUD-009 / AUD-005 / AUD-011，只改本插件）：
+- 图片配额按 UMO：max_images/max_images_mb（默认 500 张/500MB）只约束本会话，
+  淘汰只清本会话最久未用的未置顶图；另有全局封顶 max_total_images/max_total_mb
+  （默认 2000 张/2000MB，0=不限）只在新增归档时检查、超限返回 quota_full，
+  绝不跨会话淘汰（先全局预检→同 UMO 淘汰→全局复核）。
+- remember_image 扩展 action=pin|unpin|delete（缺省 pin，旧调用兼容）；默认仅
+  管理员可置顶/取消置顶/删除（pin_admin_only / image_delete_admin_only=true，
+  可配置放开）；新增置顶受 pin_max_per_umo=50 / pin_max_total=200 限制
+  （0=不限，历史置顶保留只限新增）；unpin 清 pinned/pinned_at、保留 user_note。
+- 视频笔记配额 per-UMO（video_max_notes=200 / video_max_notes_mb=1024 每会话，
+  不跨会话淘汰，本版无视频全局封顶）；启动清理一次 + 每
+  video_prune_interval_minutes=60 分钟（0=仅启动）周期清理，均在单线程
+  executor 执行并与 VideoWorker.activity_lock 互斥；terminate 取消任务、
+  shutdown(wait=True) 后才 close store。
+- MediaStore 打开前只读 meta.schema_version 做 fail-closed 闸门：> SCHEMA_VERSION(4)
+  抛 SchemaTooNewError，非整数/负数抛 SchemaVersionError，关闭连接且不写文件、
+  不清理 archive/（插件加载失败即不启用）；<4/缺表缺行按幂等迁移补齐，全部
+  DDL 成功后最后写 schema_version=4 与 schema_owner；不处理 SQLite 损坏。
 """
 
 from __future__ import annotations
@@ -128,7 +147,7 @@ from .core.video_worker import (
     describe_video_error,
 )
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 PLUGIN_DIR = Path(__file__).resolve().parent
 DATA_DIR = PLUGIN_DIR.parent.parent / "plugin_data" / PLUGIN_DIR.name
 _TURN_KEY = "_media_memory_turn_v1"
