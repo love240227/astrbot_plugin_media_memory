@@ -38,6 +38,12 @@ class MediaConfig:
     retention_days: float = 30.0
     max_images: int = 500
     max_images_mb: int = 500
+    max_total_images: int = 2000
+    max_total_mb: int = 2000
+    pin_max_per_umo: int = 50
+    pin_max_total: int = 200
+    pin_admin_only: bool = True
+    image_delete_admin_only: bool = True
     max_archive_mb: int = 32
     max_image_pixels: int = 24_000_000
     max_ocr_mb: int = 24
@@ -95,6 +101,26 @@ class MediaConfig:
             ),
             max_images=_bounded_int(raw, "max_images", default.max_images, 1, 100_000),
             max_images_mb=_bounded_int(raw, "max_images_mb", default.max_images_mb, 1, 100_000),
+            max_total_images=_bounded_int(
+                raw, "max_total_images", default.max_total_images, 0, 1_000_000
+            ),
+            max_total_mb=_bounded_int(
+                raw, "max_total_mb", default.max_total_mb, 0, 1_000_000
+            ),
+            pin_max_per_umo=_bounded_int(
+                raw, "pin_max_per_umo", default.pin_max_per_umo, 0, 100_000
+            ),
+            pin_max_total=_bounded_int(
+                raw, "pin_max_total", default.pin_max_total, 0, 1_000_000
+            ),
+            pin_admin_only=bool(_value(raw, "pin_admin_only", default.pin_admin_only)),
+            image_delete_admin_only=bool(
+                _value(
+                    raw,
+                    "image_delete_admin_only",
+                    default.image_delete_admin_only,
+                )
+            ),
             max_archive_mb=_bounded_int(raw, "max_archive_mb", default.max_archive_mb, 1, 64),
             max_image_pixels=_bounded_int(
                 raw, "max_image_pixels", default.max_image_pixels, 10_000, 100_000_000
@@ -307,6 +333,10 @@ class MediaConfig:
     @property
     def max_images_bytes(self) -> int:
         return self.max_images_mb * 1024 * 1024
+
+    @property
+    def max_total_bytes(self) -> int:
+        return self.max_total_mb * 1024 * 1024
 
     @property
     def max_tool_image_bytes(self) -> int:

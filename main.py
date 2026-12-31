@@ -200,7 +200,10 @@ def _as_bool(value: Any) -> bool:
 def _error_reason(code: str) -> str:
     labels = {
         "umo_empty": "没有会话标识，不能存取图片档案",
-        "quota_full": "图片档案配额被置顶的图占满，没有空间自动保存这张图；可以继续看原图",
+        "quota_full": "图片档案配额已满（本会话或全局上限），没有空间自动保存这张图；可以取消置顶/删除旧图后重试，或继续看原图",
+        "pin_limit_umo": "本会话置顶图片已达上限，不能再新增置顶；可以先取消一些置顶再试（已置顶的旧图不受影响）",
+        "pin_limit_total": "全库置顶图片已达上限，不能再新增置顶；可以先取消一些置顶或删除旧置顶图再试",
+        "not_found": "当前会话里找不到这个 image_id 的图片（不跨会话查找）",
         "archive_write_failed": "原始图片没能写入档案",
         "archive_db_failed": "图片索引没能写入",
         "blob_missing": "原始图片文件缺失",
@@ -236,6 +239,8 @@ class MediaMemoryPlugin(Star):
             retention_days=self.cfg.retention_days,
             max_images=self.cfg.max_images,
             max_bytes=self.cfg.max_images_bytes,
+            max_total_images=self.cfg.max_total_images,
+            max_total_bytes=self.cfg.max_total_bytes,
         )
         self.ocr = ocr_client or OcrClient(
             self.cfg.service_url, timeout=self.cfg.ocr_timeout_seconds
@@ -1588,32 +1593,84 @@ class MediaMemoryPlugin(Star):
         event: AstrMessageEvent,
         image_id: str = "",
         user_note: str = "",
+        action: str = "",
     ) -> str:
-        """当且仅当用户明确说「记住这张图/把这张图留着」时，把这张图置顶，不随 30 天到期自动清理。
+        """当用户明确说「记住这张图/把这张图留着」时置顶；用户明确要求取消置顶/删除时也在这里操作（action=unpin/delete）。
 
-        普通发图、问答、觉得重要都不算用户要求长期保存，不要擅自置顶。
+        普通发图、问答、觉得重要都不算用户要求长期保存或删除，不要擅自置顶、取消置顶或删除。
+        置顶/取消置顶默认仅管理员可以操作（配置 pin_admin_only）；删除默认仅管理员可以操作
+        （配置 image_delete_admin_only）；被拒时如实告诉用户，不要重试或绕过。
         置顶仍只存在于当前会话的图片档案里，不是人格长期记忆，不会自动写进 memory_growth。
-        用户明确说要删图时不在这里操作，应请管理员处理。
 
         Args:
-            image_id(string): 要置顶的图片 ID；留空取本轮当前图/本会话最近归档图。
+            image_id(string): 要操作的图片 ID；留空取本轮当前图/本会话最近归档图。
             user_note(string): 只填用户为这张图明确说过的说明/原话（例如「记住这张数独的初始盘面」），
-                不要填你自己猜测的图片内容；没有就留空。最多 500 字。
+                不要填你自己猜测的图片内容；没有就留空。最多 500 字。仅置顶时更新备注。
+            action(string): 省略或 pin = 置顶（默认）；unpin = 取消置顶；delete = 删除本会话这张图的档案与归档原图。只在用户明确要求取消置顶/删除时填对应值。
         """
         if not self.cfg.enabled:
             return "图片媒体档案当前已关闭。"
+        act = str(action or "pin").strip().lower()
+        if act not in ("pin", "unpin", "delete"):
+            return "action 只能是 pin / unpin / delete；不确定就不传（默认置顶）。"
+        try:
+            is_admin = bool(event.is_admin())
+        except Exception:  # noqa: BLE001 - unknown event surface is not admin
+            is_admin = False
+        if act in ("pin", "unpin") and self.cfg.pin_admin_only and not is_admin:
+            return (
+                "置顶/取消置顶目前只有管理员可以做（配置 pin_admin_only=true）；"
+                "请让管理员来操作，不要反复重试。"
+            )
+        if act == "delete" and self.cfg.image_delete_admin_only and not is_admin:
+            return (
+                "删除图片档案目前只有管理员可以做（配置 image_delete_admin_only=true）；"
+                "请让管理员来操作。"
+            )
         umo = self._umo(event)
         record, reason = self._resolve_single(event, umo, image_id)
         if record is None:
             return self._selection_error(reason)
-        pinned = self.store.pin(
-            umo, record["image_id"], note=str(user_note or "").strip()[:500]
-        )
-        if pinned is None:
+        if act == "pin":
+            row, why = self.store.pin_checked(
+                umo,
+                record["image_id"],
+                note=str(user_note or "").strip()[:500],
+                now=None,
+                max_per_umo=self.cfg.pin_max_per_umo,
+                max_total=self.cfg.pin_max_total,
+            )
+            if row is None:
+                return {
+                    "pin_limit_umo": _error_reason("pin_limit_umo"),
+                    "pin_limit_total": _error_reason("pin_limit_total"),
+                    "not_found": _error_reason("not_found"),
+                }.get(why, "置顶失败")
+            if why == "already_pinned":
+                return (
+                    f"image_id={row['image_id']} 之前已经置顶了；备注已按这次内容更新"
+                    "（没有填写就保留原备注）。"
+                )
+            n_umo, _n_total = self.store.pin_counts(umo)
+            return (
+                f"已把 image_id={row['image_id']} 置顶（本会话置顶 {n_umo}/"
+                f"{self.cfg.pin_max_per_umo or '不限'}）。直到你要求取消置顶/删除或管理员清理前，"
+                "不会因 30 天到期自动删除；仍只在本会话图片档案里，不是人格记忆。"
+            )
+        if act == "unpin":
+            row = self.store.unpin(umo, record["image_id"])
+            if row is None:
+                return _error_reason("not_found")
+            return (
+                f"已取消 image_id={row['image_id']} 的置顶；"
+                "之后会按 30 天/配额规则正常清理。"
+            )
+        ok = self.store.delete_image(umo, record["image_id"])
+        if not ok:
             return _error_reason("not_found")
         return (
-            f"已把 image_id={pinned['image_id']} 置顶，直到你要求删除或管理员清理前，"
-            "不会因 30 天到期自动删除。它仍只在当前会话的图片档案里，不是人格记忆。"
+            f"已删除 image_id={record['image_id']} 的本插件档案记录和归档原图；"
+            "不会删除 AstrBot 事件库、QQ 或大模型服务方的副本。"
         )
 
 # ── 视频闭环（P3；v0.7.0 起支持完成后自动通知）：提交 / 读取视频笔记 ──────────

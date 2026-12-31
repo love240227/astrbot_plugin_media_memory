@@ -792,6 +792,14 @@ class ConfigTests(unittest.TestCase):
     def test_defaults_match_required_design_values(self) -> None:
         cfg = MediaConfig.from_config({})
         expected = {
+            "max_images": 500,
+            "max_images_mb": 500,
+            "max_total_images": 2000,
+            "max_total_mb": 2000,
+            "pin_max_per_umo": 50,
+            "pin_max_total": 200,
+            "pin_admin_only": True,
+            "image_delete_admin_only": True,
             "video_enabled": True,
             "video_extractor_url": "http://127.0.0.1:8765",
             "video_max_duration_s": 600,
@@ -813,6 +821,8 @@ class ConfigTests(unittest.TestCase):
         }
         for key, value in expected.items():
             self.assertEqual(getattr(cfg, key), value, key)
+        self.assertEqual(cfg.max_images_bytes, 500 * 1024 * 1024)
+        self.assertEqual(cfg.max_total_bytes, 2000 * 1024 * 1024)
         self.assertEqual(cfg.video_max_source_bytes, 200 * 1024 * 1024)
         self.assertEqual(cfg.video_max_notes_bytes, 1024 * 1024 * 1024)
 
@@ -832,8 +842,33 @@ class ConfigTests(unittest.TestCase):
                 "video_extractor_url": "http://127.0.0.1:8765/",
                 "video_pending_ttl_s": 99999,
                 "video_pending_max": 0,
+                "max_total_images": -5,
+                "max_total_mb": -1,
+                "pin_max_per_umo": -1,
+                "pin_max_total": -1,
             }
         )
+        self.assertEqual(cfg.max_total_images, 0)
+        self.assertEqual(cfg.max_total_mb, 0)
+        self.assertEqual(cfg.pin_max_per_umo, 0)
+        self.assertEqual(cfg.pin_max_total, 0)
+        clamped = MediaConfig.from_config(
+            {
+                "max_total_images": 5_000_000,
+                "max_total_mb": 5_000_000,
+                "pin_max_per_umo": 5_000_000,
+                "pin_max_total": 5_000_000,
+            }
+        )
+        self.assertEqual(clamped.max_total_images, 1_000_000)
+        self.assertEqual(clamped.max_total_mb, 1_000_000)
+        self.assertEqual(clamped.pin_max_per_umo, 100_000)
+        self.assertEqual(clamped.pin_max_total, 1_000_000)
+        relaxed = MediaConfig.from_config(
+            {"pin_admin_only": False, "image_delete_admin_only": False}
+        )
+        self.assertFalse(relaxed.pin_admin_only)
+        self.assertFalse(relaxed.image_delete_admin_only)
         self.assertEqual(cfg.video_max_duration_s, 600)
         self.assertEqual(cfg.video_max_source_mb, 200)
         self.assertEqual(cfg.video_max_frames, 8)
@@ -866,6 +901,14 @@ class ConfigTests(unittest.TestCase):
         )
         defaults = MediaConfig.from_config({})
         for key in (
+            "max_images",
+            "max_images_mb",
+            "max_total_images",
+            "max_total_mb",
+            "pin_max_per_umo",
+            "pin_max_total",
+            "pin_admin_only",
+            "image_delete_admin_only",
             "video_enabled",
             "video_extractor_url",
             "video_max_duration_s",

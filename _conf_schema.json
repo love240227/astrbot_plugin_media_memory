@@ -22,12 +22,42 @@
   "max_images": {
     "type": "int",
     "default": 500,
-    "description": "图片档案最多条数；满时先清最久未用的未置顶图"
+    "description": "每个会话（UMO）最多保留的图片档案条数；满时只清本会话最久未用的未置顶图，不会动其他会话的图片"
   },
   "max_images_mb": {
     "type": "int",
     "default": 500,
-    "description": "图片档案最大总字节数（MB）；绝不会为了腾空间删除已置顶图"
+    "description": "每个会话（UMO）图片档案最大总字节数（MB）；满时只清本会话最久未用的未置顶图，绝不会为了腾空间删除已置顶图"
+  },
+  "max_total_images": {
+    "type": "int",
+    "default": 2000,
+    "description": "图片档案全局总条数封顶（所有会话合计；0=不限）；只在新增归档时检查，超限返回 quota_full，绝不为了腾空间跨会话淘汰旧图"
+  },
+  "max_total_mb": {
+    "type": "int",
+    "default": 2000,
+    "description": "图片档案全局总字节封顶（MB，所有会话合计；0=不限）；只在新增归档时检查，超限不保存新图、不淘汰任何旧图"
+  },
+  "pin_max_per_umo": {
+    "type": "int",
+    "default": 50,
+    "description": "每个会话最多置顶多少张图片（0=不限）；只检查新增置顶，超过上限的历史置顶保留、不自动取消"
+  },
+  "pin_max_total": {
+    "type": "int",
+    "default": 200,
+    "description": "全库最多置顶多少张图片（0=不限）；只检查新增置顶，超过上限的历史置顶保留、不自动取消"
+  },
+  "pin_admin_only": {
+    "type": "bool",
+    "default": true,
+    "description": "是否仅管理员可以置顶/取消置顶（remember_image 的 pin/unpin）；false=所有成员可（仍受置顶上限约束）"
+  },
+  "image_delete_admin_only": {
+    "type": "bool",
+    "default": true,
+    "description": "是否仅管理员可以删除图片档案（remember_image 的 delete）；false=所有成员可删除本会话图片档案与归档原图，请谨慎"
   },
   "max_archive_mb": {
     "type": "int",
@@ -202,12 +232,12 @@
   "video_max_notes": {
     "type": "int",
     "default": 200,
-    "description": "全部会话合计最多保留多少条视频笔记；超限按 last_used_at 最久未用淘汰（不保留置顶）"
+    "description": "每个会话（UMO）最多保留多少条视频笔记；超限只按 last_used_at 淘汰本会话最久未用的笔记（不保留置顶）；总量随会话数增长"
   },
   "video_max_notes_mb": {
     "type": "int",
     "default": 1024,
-    "description": "全部会话合计视频笔记（关键帧文件 + 文本）的最大体积（MB）；超限按 last_used_at 最久未用淘汰"
+    "description": "每个会话（UMO）视频笔记（关键帧文件 + 文本）的最大体积（MB）；超限只淘汰本会话最久未用的笔记；总量随会话数增长"
   },
   "video_jobs_retention_days": {
     "type": "float",
