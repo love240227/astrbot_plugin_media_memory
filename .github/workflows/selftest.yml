@@ -26,6 +26,8 @@ jobs:
           python -X utf8 -B tests/selftest.py
           python -X utf8 -B tests/caption_core_test.py
           python -X utf8 -B tests/store_caption_test.py
+          python -X utf8 -B tests/store_schema_test.py
+          python -X utf8 -B tests/store_quota_test.py
           python -X utf8 -B tests/query_rewrite_test.py
           python -X utf8 -B tests/semantic_recall_test.py
           python -X utf8 -B tests/video_core_test.py
