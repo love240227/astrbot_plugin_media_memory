@@ -539,7 +539,7 @@ class VideoWorker:
             self._log("info", f"[media_memory] video_job job={job_id} stage=cancelled")
             raise
         except VideoTaskError as exc:
-            self._cleanup_temp(job_id, video_id, note_created)
+            await asyncio.to_thread(self._cleanup_temp, job_id, video_id, note_created)
             try:
                 self.video_store.fail_job(
                     job_id, exc.code, error_hint=exc.hint, now=self.clock()
@@ -553,7 +553,7 @@ class VideoWorker:
                 f"elapsed_ms={int((time.perf_counter() - started) * 1000)}",
             )
         except Exception as exc:  # noqa: BLE001 - never raise into a chat event
-            self._cleanup_temp(job_id, video_id, note_created)
+            await asyncio.to_thread(self._cleanup_temp, job_id, video_id, note_created)
             try:
                 self.video_store.fail_job(
                     job_id, "internal_error", error_hint=type(exc).__name__, now=self.clock()
@@ -566,7 +566,7 @@ class VideoWorker:
                 f"error=internal_error type={type(exc).__name__}",
             )
         finally:
-            self._cleanup_temp(job_id, video_id, note_created)
+            await asyncio.to_thread(self._cleanup_temp, job_id, video_id, note_created)
 
     # ── 8765 extractor ──────────────────────────────────────────────────────
 

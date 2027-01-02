@@ -23,6 +23,9 @@ def _read_json(response: Any) -> dict[str, Any]:
     return value
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 class OcrClient:
     def __init__(self, base_url: str, *, timeout: float = 20.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -36,7 +39,7 @@ class OcrClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _NO_PROXY_OPENER.open(request, timeout=self.timeout) as response:
                 payload = _read_json(response)
         except urllib.error.HTTPError as exc:
             # A rejected image is deterministic; do not echo response details into logs.
@@ -49,7 +52,7 @@ class OcrClient:
             raise OcrUnavailable(code) from exc
         except (TimeoutError, urllib.error.URLError, OSError) as exc:
             reason = getattr(exc, "reason", None)
-            if isinstance(reason, TimeoutError):
+            if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
                 raise OcrUnavailable("ocr_timeout") from exc
             raise OcrUnavailable("ocr_unavailable") from exc
         except (ValueError, json.JSONDecodeError) as exc:
@@ -64,7 +67,7 @@ class OcrClient:
     async def health(self) -> dict[str, Any]:
         def _get() -> dict[str, Any]:
             try:
-                with urllib.request.urlopen(self.base_url + "/health", timeout=3.0) as response:
+                with _NO_PROXY_OPENER.open(self.base_url + "/health", timeout=3.0) as response:
                     return _read_json(response)
             except Exception as exc:  # noqa: BLE001
                 raise OcrUnavailable("ocr_unavailable") from exc

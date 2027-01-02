@@ -783,6 +783,32 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         ready = {"caption": "主体：一只白猫", "caption_status": "ready"}
         self.assertTrue(self.plugin._brief_preview(ready).startswith("主体：一只白猫"))
 
+    def test_ocr_client_no_proxy_and_direct_timeout_classification(self) -> None:
+        from astrbot_plugin_media_memory.core import ocr_client as oc
+
+        # AUD-054: OcrClient uses ProxyHandler({}) opener (no proxy handlers with proxies).
+        handlers = getattr(oc._NO_PROXY_OPENER, "handlers", [])
+        active_proxies = [
+            h for h in handlers
+            if isinstance(h, oc.urllib.request.ProxyHandler) and getattr(h, "proxies", None)
+        ]
+        self.assertEqual(active_proxies, [])
+
+        # DELTA-14: Direct TimeoutError maps to ocr_timeout (not ocr_unavailable).
+        client = oc.OcrClient("http://127.0.0.1:8770", timeout=1.0)
+        orig_open = oc._NO_PROXY_OPENER.open
+
+        def _raise_timeout(*_a, **_k):
+            raise TimeoutError("timed out")
+
+        oc._NO_PROXY_OPENER.open = _raise_timeout
+        try:
+            with self.assertRaises(oc.OcrUnavailable) as ctx:
+                client._post_sync(b"png")
+            self.assertEqual(ctx.exception.code, "ocr_timeout")
+        finally:
+            oc._NO_PROXY_OPENER.open = orig_open
+
 
 async def _main() -> int:
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
