@@ -511,17 +511,21 @@ class StoreQuotaTests(unittest.TestCase):
         store.close()
         self.store = None
 
-        # Reopen with a smaller per-UMO quota: umo-a is over quota, umo-b is not.
+        # DELTA-13: Reopen with smaller per-UMO quota; pure read stats() does NOT mutate DB.
         store = self._open(retention_days=30, max_images=2)
         st = store.stats("umo-a", now=NOW + 10)
-        self.assertEqual(st["images"], 2)
-        self.assertEqual(st["images_total"], 3)
+        self.assertEqual(st["images"], 3)
+        self.assertEqual(st["images_total"], 4)
+        # Explicit prune() enforces per-UMO quota without touching umo-b.
+        pruned = store.prune(now=NOW + 10)
+        self.assertEqual(pruned["removed"], 1)
+        st_after = store.stats("umo-a", now=NOW + 10)
+        self.assertEqual(st_after["images"], 2)
+        self.assertEqual(st_after["images_total"], 3)
         self.assertIsNone(_raw(store, "umo-a", a1["image_id"], now=NOW + 10))
         self.assertIsNotNone(_raw(store, "umo-a", a2["image_id"], now=NOW + 10))
         self.assertIsNotNone(_raw(store, "umo-a", a3["image_id"], now=NOW + 10))
-        # umo-b data is untouched.
         self.assertIsNotNone(_raw(store, "umo-b", b1["image_id"], now=NOW + 10))
-        self.assertEqual(store.stats(now=NOW + 10)["images_total"], 3)
 
     def test_read_path_and_prune_maintain_each_umo_independently(self) -> None:
         store = self._open(retention_days=30, max_images=4)
@@ -532,29 +536,23 @@ class StoreQuotaTests(unittest.TestCase):
 
         # Reopen at max_images=2: both UMOs are over quota.
         store = self._open(retention_days=30, max_images=2)
-        # A read-path call for umo-a only brings umo-a under quota.
+        # DELTA-13: Read-path calls (latest/get/search/caption_candidates/stats)
+        # never delete rows or run write transactions.
         self.assertIsNotNone(store.latest("umo-a", now=NOW + 20))
-        # Inspect umo-b without triggering its own maintenance: it still has 3.
+        self.assertEqual(store._umo_stats_locked("umo-a")[0], 3)
         self.assertEqual(store._umo_stats_locked("umo-b")[0], 3)
-        self.assertIsNotNone(
-            store._db.execute(
-                "SELECT 1 FROM images WHERE umo = 'umo-b' AND image_id = ?",
-                (b[0]["image_id"],),
-            ).fetchone()
-        )
-        self.assertIsNone(_raw(store, "umo-a", a[0]["image_id"], now=NOW + 20))
-        self.assertIsNotNone(_raw(store, "umo-a", a[2]["image_id"], now=NOW + 20))
 
-        # Global stats()/prune() maintenance evicts per UMO only (never across):
+        # Global prune() maintenance evicts per UMO only (never across):
         # each UMO keeps its two newest rows; total ends at 4, not 2.
         result = store.prune(now=NOW + 20)
-        self.assertEqual(result["removed"], 1)
+        self.assertEqual(result["removed"], 2)
         self.assertEqual(store.stats(now=NOW + 20)["images_total"], 4)
+        self.assertIsNone(_raw(store, "umo-a", a[0]["image_id"], now=NOW + 20))
+        self.assertIsNotNone(_raw(store, "umo-a", a[1]["image_id"], now=NOW + 20))
+        self.assertIsNotNone(_raw(store, "umo-a", a[2]["image_id"], now=NOW + 20))
         self.assertIsNone(_raw(store, "umo-b", b[0]["image_id"], now=NOW + 20))
         self.assertIsNotNone(_raw(store, "umo-b", b[1]["image_id"], now=NOW + 20))
         self.assertIsNotNone(_raw(store, "umo-b", b[2]["image_id"], now=NOW + 20))
-        self.assertIsNotNone(_raw(store, "umo-a", a[1]["image_id"], now=NOW + 20))
-        self.assertIsNotNone(_raw(store, "umo-a", a[2]["image_id"], now=NOW + 20))
 
         # Global prune reports rows removed by its per-UMO enforcement.
         store.close()
@@ -572,6 +570,31 @@ class StoreQuotaTests(unittest.TestCase):
             self.assertIsNone(_raw(store, umo, rows[0]["image_id"], now=NOW + 60))
             self.assertIsNotNone(_raw(store, umo, rows[1]["image_id"], now=NOW + 60))
             self.assertIsNotNone(_raw(store, umo, rows[2]["image_id"], now=NOW + 60))
+
+    def test_delta13_read_filters_expired_without_mutating_and_indexes_exist(self) -> None:
+        store = self._open(retention_days=30, max_images=5)
+        old = self._add_ok(store, "umo-a", now=NOW)
+        store.set_caption("umo-a", old["image_id"], status="ready", text="过期关键词", model="m", now=NOW)
+        future = NOW + 40 * 86400
+        # Read paths hide expired unpinned rows without executing DELETE.
+        self.assertIsNone(store.get("umo-a", old["image_id"], now=future))
+        self.assertIsNone(store.latest("umo-a", now=future))
+        self.assertEqual(store.search("umo-a", "过期关键词", now=future), [])
+        self.assertEqual(store.caption_candidates("umo-a", now=future), [])
+        self.assertEqual(store.stats("umo-a", now=future)["images"], 0)
+        # Underlying row and file remain untouched until prune()/write runs.
+        raw_count = int(store._db.execute("SELECT COUNT(*) AS n FROM images").fetchone()["n"])
+        self.assertEqual(raw_count, 1)
+        self.assertTrue((store.data_dir / old["blob_rel"]).is_file())
+        # Required indexes exist while staying on SCHEMA_VERSION=4.
+        indexes = {
+            str(r["name"])
+            for r in store._db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        self.assertIn("idx_images_pinned_seen", indexes)
+        self.assertIn("idx_video_notes_umo_key", indexes)
 
     # ── TTL is still global (existing semantics) ─────────────────────────────
 

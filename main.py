@@ -147,7 +147,7 @@ from .core.video_worker import (
     describe_video_error,
 )
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 PLUGIN_DIR = Path(__file__).resolve().parent
 DATA_DIR = PLUGIN_DIR.parent.parent / "plugin_data" / PLUGIN_DIR.name
 _TURN_KEY = "_media_memory_turn_v1"
@@ -682,8 +682,9 @@ class MediaMemoryPlugin(Star):
             )
         except ImageRejected as exc:
             return None, str(exc)
-        digest = hashlib.sha256(raw).hexdigest()
-        return self.store.add_archive(
+        digest = await asyncio.to_thread(lambda b: hashlib.sha256(b).hexdigest(), raw)
+        return await asyncio.to_thread(
+            self.store.add_archive,
             umo=umo,
             sha256=digest,
             blob=raw,

@@ -926,6 +926,36 @@ class VideoStoreTests(unittest.TestCase):
         self.assertFalse(self.vs.touch_note("umo-b", first["video_id"], now=600.0))
         self.assertEqual(self.vs.touch_note("umo-a", second["video_id"], now=600.0), True)
 
+    def test_aud031_enqueue_falls_back_to_active_note_after_job_pruned(self) -> None:
+        t0 = 1_000_000.0
+        job, note = self._make_note(
+            source_key="bili:BV1aud031",
+            created_at=t0,
+            title="常看视频",
+        )
+        # Touch note at day 25 so note stays within 30d retention by last_used_at,
+        # while the original video_jobs row expires at day 31 by created_at.
+        self.vs.touch_note("umo-a", note["video_id"], now=t0 + 25 * 86400)
+        pruned = self.vs.prune(
+            now=t0 + 31 * 86400,
+            retention_days=30.0,
+            jobs_retention_days=30.0,
+        )
+        self.assertEqual(pruned["jobs_removed"], 1)
+        self.assertEqual(pruned["notes_removed"], 0)
+        self.assertIsNone(self.vs.get_job(job["job_id"]))
+
+        res = self.vs.enqueue_or_reuse(
+            umo="umo-a",
+            source_kind="bilibili",
+            source_key="bili:BV1aud031",
+            pipeline_version="p3-v1",
+            now=t0 + 32 * 86400,
+        )
+        self.assertEqual(res["action"], "reuse_note")
+        self.assertEqual(res["note"]["video_id"], note["video_id"])
+        self.assertEqual(res["note"]["last_used_at"], t0 + 32 * 86400)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

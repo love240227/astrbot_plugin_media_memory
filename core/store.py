@@ -119,6 +119,8 @@ CREATE INDEX IF NOT EXISTS idx_video_notes_umo_used
     ON video_notes (umo, last_used_at DESC);
 CREATE INDEX IF NOT EXISTS idx_video_notes_umo_created
     ON video_notes (umo, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_video_notes_umo_key
+    ON video_notes (umo, source_key, pipeline_version, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS video_notifications (
     job_id TEXT PRIMARY KEY,
@@ -303,6 +305,8 @@ class MediaStore:
                 ON images (umo, last_seen_at DESC);
             CREATE INDEX IF NOT EXISTS idx_images_umo_used
                 ON images (umo, last_used_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_images_pinned_seen
+                ON images (pinned, last_seen_at);
             """
         )
         self._ensure_caption_columns_locked()
@@ -406,18 +410,38 @@ class MediaStore:
         except OSError:
             pass
 
-    def _delete_ids_locked(self, image_ids: list[str]) -> int:
+    def _unlink_rels(self, rels: list[str]) -> None:
+        for rel in rels:
+            self._unlink_rel(rel)
+
+    def _delete_ids_sql_locked(self, image_ids: list[str]) -> tuple[int, list[str]]:
+        """Batch-delete rows in a single SQLite transaction; return blob_rels for out-of-lock unlink."""
+        unique_ids = list(dict.fromkeys(str(i) for i in image_ids if i))
+        if not unique_ids:
+            return 0, []
+        rels: list[str] = []
         deleted = 0
-        for image_id in image_ids:
-            row = self._db.execute(
-                "SELECT blob_rel FROM images WHERE image_id = ?", (image_id,)
-            ).fetchone()
-            if row is None:
-                continue
-            self._db.execute("DELETE FROM images WHERE image_id = ?", (image_id,))
+        # Chunk to stay well under SQLite variable limit (999).
+        for start in range(0, len(unique_ids), 500):
+            chunk = unique_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._db.execute(
+                f"SELECT blob_rel FROM images WHERE image_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            rels.extend(str(row["blob_rel"]) for row in rows if row["blob_rel"])
+            cursor = self._db.execute(
+                f"DELETE FROM images WHERE image_id IN ({placeholders})",
+                chunk,
+            )
+            deleted += int(cursor.rowcount or 0)
+        if deleted:
             self._db.commit()
-            self._unlink_rel(str(row["blob_rel"]))
-            deleted += 1
+        return deleted, rels
+
+    def _delete_ids_locked(self, image_ids: list[str]) -> int:
+        deleted, rels = self._delete_ids_sql_locked(image_ids)
+        self._unlink_rels(rels)
         return deleted
 
     def _oldest_unpinned(self, limit: int = 1, umo: str = "") -> list[sqlite3.Row]:
@@ -437,12 +461,14 @@ class MediaStore:
             )
         )
 
-    def _prune_expired_locked(self, now: float, umo: str = "") -> list[str]:
+    def _prune_expired_locked(
+        self, now: float, umo: str = "", *, pending_unlinks: list[str] | None = None
+    ) -> list[str]:
         cutoff = now - self.retention_seconds
         if umo:
             rows = list(
                 self._db.execute(
-                    "SELECT image_id, blob_rel FROM images "
+                    "SELECT image_id FROM images "
                     "WHERE pinned = 0 AND last_seen_at < ? AND umo = ?",
                     (cutoff, umo),
                 )
@@ -450,28 +476,64 @@ class MediaStore:
         else:
             rows = list(
                 self._db.execute(
-                    "SELECT image_id, blob_rel FROM images "
+                    "SELECT image_id FROM images "
                     "WHERE pinned = 0 AND last_seen_at < ?",
                     (cutoff,),
                 )
             )
         ids = [str(row["image_id"]) for row in rows]
         if ids:
-            self._delete_ids_locked(ids)
+            _n, rels = self._delete_ids_sql_locked(ids)
+            if pending_unlinks is not None:
+                pending_unlinks.extend(rels)
+            else:
+                self._unlink_rels(rels)
         return ids
 
-    def _evict_over_quota_locked(self, umo: str, add_count: int, add_bytes: int) -> bool:
+    def _evict_over_quota_locked(
+        self,
+        umo: str,
+        add_count: int,
+        add_bytes: int,
+        *,
+        pending_unlinks: list[str] | None = None,
+    ) -> bool:
         """Evict this UMO's oldest unpinned rows until its own quota fits.
 
         Never touches another UMO, and never evicts pinned rows.
         """
         count, total = self._umo_stats_locked(umo)
-        while count + add_count > self.max_images or total + add_bytes > self.max_bytes:
-            victims = self._oldest_unpinned(1, umo)
-            if not victims:
-                return False
-            self._delete_ids_locked([str(victims[0]["image_id"])])
-            count, total = self._umo_stats_locked(umo)
+        if count + add_count <= self.max_images and total + add_bytes <= self.max_bytes:
+            return True
+        candidates = list(
+            self._db.execute(
+                "SELECT image_id, bytes FROM images WHERE pinned = 0 AND umo = ? "
+                "ORDER BY last_used_at ASC, last_seen_at ASC, image_id ASC",
+                (umo,),
+            )
+        )
+        victims: list[str] = []
+        for row in candidates:
+            if count + add_count <= self.max_images and total + add_bytes <= self.max_bytes:
+                break
+            victims.append(str(row["image_id"]))
+            count -= 1
+            total -= int(row["bytes"])
+        if count + add_count > self.max_images or total + add_bytes > self.max_bytes:
+            # Evict what we could? Match original behavior: evict unpinned until none left, then return False.
+            if victims:
+                _n, rels = self._delete_ids_sql_locked(victims)
+                if pending_unlinks is not None:
+                    pending_unlinks.extend(rels)
+                else:
+                    self._unlink_rels(rels)
+            return False
+        if victims:
+            _n, rels = self._delete_ids_sql_locked(victims)
+            if pending_unlinks is not None:
+                pending_unlinks.extend(rels)
+            else:
+                self._unlink_rels(rels)
         return True
 
     def _global_caps_allow_locked(self, add_count: int, add_bytes: int) -> bool:
@@ -488,37 +550,48 @@ class MediaStore:
         return True
 
     def _make_room_locked(
-        self, now: float, add_count: int, add_bytes: int, *, umo: str = ""
+        self,
+        now: float,
+        add_count: int,
+        add_bytes: int,
+        *,
+        umo: str = "",
+        pending_unlinks: list[str] | None = None,
     ) -> bool:
         """Enforce TTL and per-UMO quotas; the global caps only reject.
 
         For a concrete ``umo``: TTL cleanup (global, as before) -> global cap
         pre-check (reject without evicting anything) -> per-UMO LRU eviction ->
-        global cap re-check. With ``umo == ""`` (``prune()``/``stats()``
-        maintenance) every UMO is brought under its own quota; the global caps
-        never evict.
+        global cap re-check. With ``umo == ""`` (``prune()`` maintenance) every
+        UMO is brought under its own quota; the global caps never evict.
         """
-        self._prune_expired_locked(now)
+        self._prune_expired_locked(now, pending_unlinks=pending_unlinks)
         if not umo:
             for each_umo in self._distinct_umos_locked():
-                self._evict_over_quota_locked(each_umo, 0, 0)
+                self._evict_over_quota_locked(
+                    each_umo, 0, 0, pending_unlinks=pending_unlinks
+                )
             return True
         if not self._global_caps_allow_locked(add_count, add_bytes):
             return False
-        if not self._evict_over_quota_locked(umo, add_count, add_bytes):
+        if not self._evict_over_quota_locked(
+            umo, add_count, add_bytes, pending_unlinks=pending_unlinks
+        ):
             return False
         return self._global_caps_allow_locked(add_count, add_bytes)
 
     def prune(self, *, now: float | None = None) -> dict[str, int]:
         moment = time.time() if now is None else float(now)
+        unlinks: list[str] = []
         with self._lock:
             before_n, before_bytes = self._stats_locked()
-            self._make_room_locked(moment, 0, 0)
+            self._make_room_locked(moment, 0, 0, pending_unlinks=unlinks)
             after_n, after_bytes = self._stats_locked()
-            return {
-                "removed": before_n - after_n,
-                "freed_bytes": before_bytes - after_bytes,
-            }
+        self._unlink_rels(unlinks)
+        return {
+            "removed": before_n - after_n,
+            "freed_bytes": before_bytes - after_bytes,
+        }
 
     def get(
         self,
@@ -531,10 +604,12 @@ class MediaStore:
         if not umo or not image_id:
             return None
         moment = time.time() if now is None else float(now)
+        cutoff = moment - self.retention_seconds
         with self._lock:
-            self._make_room_locked(moment, 0, 0, umo=umo)
             row = self._db.execute(
-                "SELECT * FROM images WHERE umo = ? AND image_id = ?", (umo, image_id)
+                "SELECT * FROM images WHERE umo = ? AND image_id = ? "
+                "AND (pinned = 1 OR last_seen_at >= ?)",
+                (umo, image_id, cutoff),
             ).fetchone()
             if row is None:
                 return None
@@ -553,11 +628,13 @@ class MediaStore:
         if not umo:
             return None
         moment = time.time() if now is None else float(now)
+        cutoff = moment - self.retention_seconds
         with self._lock:
-            self._make_room_locked(moment, 0, 0, umo=umo)
             row = self._db.execute(
-                "SELECT * FROM images WHERE umo = ? ORDER BY last_seen_at DESC, rowid DESC LIMIT 1",
-                (umo,),
+                "SELECT * FROM images WHERE umo = ? "
+                "AND (pinned = 1 OR last_seen_at >= ?) "
+                "ORDER BY last_seen_at DESC, rowid DESC LIMIT 1",
+                (umo, cutoff),
             ).fetchone()
             return _row_dict(row)
 
@@ -575,8 +652,9 @@ class MediaStore:
         if not terms:
             return []
         moment = time.time() if now is None else float(now)
-        clauses: list[str] = []
-        args: list[Any] = [umo]
+        cutoff = moment - self.retention_seconds
+        clauses: list[str] = ["(pinned = 1 OR last_seen_at >= ?)"]
+        args: list[Any] = [umo, cutoff]
         for term in terms[:8]:
             clauses.append(
                 "(instr(lower(ocr_text), ?) > 0 OR instr(lower(user_note), ?) > 0 "
@@ -585,7 +663,6 @@ class MediaStore:
             args.extend((term, term, term))
         args.append(max(1, min(10, int(limit))))
         with self._lock:
-            self._make_room_locked(moment, 0, 0, umo=umo)
             rows = self._db.execute(
                 "SELECT * FROM images WHERE umo = ? AND "
                 + " AND ".join(clauses)
@@ -619,14 +696,15 @@ class MediaStore:
             return []
         cap = min(cap, 100)
         moment = time.time() if now is None else float(now)
+        cutoff = moment - self.retention_seconds
         with self._lock:
-            self._make_room_locked(moment, 0, 0, umo=umo)
             rows = self._db.execute(
                 "SELECT * FROM images WHERE umo = ? "
+                "AND (pinned = 1 OR last_seen_at >= ?) "
                 "AND caption IS NOT NULL AND TRIM(caption) != '' "
                 "ORDER BY pinned DESC, last_used_at DESC, last_seen_at DESC, rowid DESC "
                 "LIMIT ?",
-                (umo, cap),
+                (umo, cutoff, cap),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -651,6 +729,7 @@ class MediaStore:
         if ext not in {"jpg", "png", "webp", "bmp"}:
             return None, "extension_invalid"
         moment = time.time() if now is None else float(now)
+        # Fast-path duplicate check under lock before touching disk.
         with self._lock:
             existing = self._db.execute(
                 "SELECT * FROM images WHERE umo = ? AND sha256 = ?", (umo, sha256)
@@ -675,56 +754,93 @@ class MediaStore:
                     "SELECT * FROM images WHERE umo = ? AND sha256 = ?", (umo, sha256)
                 ).fetchone()
                 return dict(fresh), "existing"
-            if not self._make_room_locked(moment, 1, len(blob), umo=umo):
-                return None, "quota_full"
-            image_id = "img_" + secrets.token_hex(8)
-            rel = f"archive/{image_id}.{ext}"
-            target = self.data_dir / rel
-            tmp = target.with_suffix(target.suffix + ".tmp")
+
+        # Write immutable blob outside self._lock so large writes never block SQLite readers.
+        image_id = "img_" + secrets.token_hex(8)
+        rel = f"archive/{image_id}.{ext}"
+        target = self.data_dir / rel
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        try:
+            tmp.write_bytes(blob)
+            os.replace(tmp, target)
+        except OSError:
             try:
-                tmp.write_bytes(blob)
-                os.replace(tmp, target)
+                tmp.unlink(missing_ok=True)
             except OSError:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                return None, "archive_write_failed"
-            try:
+                pass
+            return None, "archive_write_failed"
+
+        unlinks: list[str] = []
+        created_row: dict[str, Any] | None = None
+        status = ""
+        with self._lock:
+            existing = self._db.execute(
+                "SELECT * FROM images WHERE umo = ? AND sha256 = ?", (umo, sha256)
+            ).fetchone()
+            if existing is not None:
                 self._db.execute(
-                    """
-                    INSERT INTO images (
-                        image_id, umo, sha256, blob_rel, mime, width, height, bytes,
-                        source_kind, message_id, sender_id, first_seen_at,
-                        last_seen_at, last_used_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    "UPDATE images SET last_seen_at = ?, source_kind = ?, message_id = ?, "
+                    "sender_id = ?, width = ?, height = ? WHERE umo = ? AND sha256 = ?",
                     (
-                        image_id,
-                        umo,
-                        sha256,
-                        rel,
-                        mime,
-                        int(width),
-                        int(height),
-                        len(blob),
+                        moment,
                         source_kind,
                         str(message_id or ""),
                         str(sender_id or ""),
-                        moment,
-                        moment,
-                        moment,
+                        int(width),
+                        int(height),
+                        umo,
+                        sha256,
                     ),
                 )
                 self._db.commit()
-            except sqlite3.Error:
-                self._db.rollback()
-                self._unlink_rel(rel)
-                return None, "archive_db_failed"
-            row = self._db.execute(
-                "SELECT * FROM images WHERE image_id = ?", (image_id,)
-            ).fetchone()
-            return dict(row), "created"
+                fresh = self._db.execute(
+                    "SELECT * FROM images WHERE umo = ? AND sha256 = ?", (umo, sha256)
+                ).fetchone()
+                created_row, status = dict(fresh), "existing"
+                unlinks.append(rel)
+            elif not self._make_room_locked(
+                moment, 1, len(blob), umo=umo, pending_unlinks=unlinks
+            ):
+                created_row, status = None, "quota_full"
+                unlinks.append(rel)
+            else:
+                try:
+                    self._db.execute(
+                        """
+                        INSERT INTO images (
+                            image_id, umo, sha256, blob_rel, mime, width, height, bytes,
+                            source_kind, message_id, sender_id, first_seen_at,
+                            last_seen_at, last_used_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            image_id,
+                            umo,
+                            sha256,
+                            rel,
+                            mime,
+                            int(width),
+                            int(height),
+                            len(blob),
+                            source_kind,
+                            str(message_id or ""),
+                            str(sender_id or ""),
+                            moment,
+                            moment,
+                            moment,
+                        ),
+                    )
+                    self._db.commit()
+                    row = self._db.execute(
+                        "SELECT * FROM images WHERE image_id = ?", (image_id,)
+                    ).fetchone()
+                    created_row, status = dict(row), "created"
+                except sqlite3.Error:
+                    self._db.rollback()
+                    created_row, status = None, "archive_db_failed"
+                    unlinks.append(rel)
+        self._unlink_rels(unlinks)
+        return created_row, status
 
     def set_ocr(
         self,
@@ -929,31 +1045,37 @@ class MediaStore:
     ) -> bool:
         if not umo or not image_id:
             return False
+        unlinks: list[str] = []
         with self._lock:
             row = self._db.execute(
                 "SELECT image_id FROM images WHERE umo = ? AND image_id = ?", (umo, image_id)
             ).fetchone()
             if row is None:
                 return False
-            self._delete_ids_locked([image_id])
-            return True
+            _n, rels = self._delete_ids_sql_locked([image_id])
+            unlinks.extend(rels)
+        self._unlink_rels(unlinks)
+        return True
 
     def stats(self, umo: str = "", *, now: float | None = None) -> dict[str, int]:
         moment = time.time() if now is None else float(now)
+        cutoff = moment - self.retention_seconds
         with self._lock:
-            self._make_room_locked(moment, 0, 0, umo=umo)
-            total_n, total_bytes = self._stats_locked()
-            pinned_total = int(
-                self._db.execute(
-                    "SELECT COUNT(*) AS n FROM images WHERE pinned = 1"
-                ).fetchone()["n"]
-            )
+            all_row = self._db.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS total, "
+                "COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0) AS pinned "
+                "FROM images WHERE pinned = 1 OR last_seen_at >= ?",
+                (cutoff,),
+            ).fetchone()
+            total_n = int(all_row["n"])
+            total_bytes = int(all_row["total"])
+            pinned_total = int(all_row["pinned"])
             if umo:
                 row = self._db.execute(
                     "SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS total, "
                     "COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0) AS pinned "
-                    "FROM images WHERE umo = ?",
-                    (umo,),
+                    "FROM images WHERE umo = ? AND (pinned = 1 OR last_seen_at >= ?)",
+                    (umo, cutoff),
                 ).fetchone()
                 images = int(row["n"])
                 total = int(row["total"])

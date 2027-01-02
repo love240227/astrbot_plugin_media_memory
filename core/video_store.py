@@ -149,21 +149,20 @@ class VideoStore:
     def clear_video_tmp(self) -> int:
         """Remove every child of ``video_tmp`` (the root itself is kept)."""
         removed = 0
-        with self._lock:
-            self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            children = list(self.tmp_dir.iterdir())
+        except OSError:
+            return 0
+        for child in children:
             try:
-                children = list(self.tmp_dir.iterdir())
+                if child.is_symlink() or child.is_file():
+                    child.unlink(missing_ok=True)
+                elif child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                removed += 1
             except OSError:
-                return 0
-            for child in children:
-                try:
-                    if child.is_symlink() or child.is_file():
-                        child.unlink(missing_ok=True)
-                    elif child.is_dir():
-                        shutil.rmtree(child, ignore_errors=True)
-                    removed += 1
-                except OSError:
-                    continue
+                continue
         return removed
 
     # ── jobs ────────────────────────────────────────────────────────────────
@@ -308,6 +307,31 @@ class VideoStore:
                     "action": "reuse_note",
                     "job": job,
                     "note": dict(fresh) if fresh is not None else dict(note_row),
+                }
+            # 1b) AUD-031: Fallback directly to video_notes when older video_jobs
+            # rows were pruned by created_at while the note is still active by last_used_at.
+            direct_note = self._db.execute(
+                "SELECT * FROM video_notes WHERE umo = ? AND source_key = ? "
+                "AND pipeline_version = ? "
+                "ORDER BY last_used_at DESC, created_at DESC, rowid DESC LIMIT 1",
+                (str(umo), str(source_key), str(pipeline_version)),
+            ).fetchone()
+            if direct_note is not None:
+                vid = str(direct_note["video_id"])
+                self._db.execute(
+                    "UPDATE video_notes SET last_used_at = ? "
+                    "WHERE umo = ? AND video_id = ?",
+                    (moment, str(umo), vid),
+                )
+                self._db.commit()
+                fresh = self._db.execute(
+                    "SELECT * FROM video_notes WHERE umo = ? AND video_id = ?",
+                    (str(umo), vid),
+                ).fetchone()
+                return {
+                    "action": "reuse_note",
+                    "job": None,
+                    "note": dict(fresh) if fresh is not None else dict(direct_note),
                 }
             # 2) An in-flight identical request reuses the same job.
             for job in rows:
@@ -810,8 +834,8 @@ class VideoStore:
                     pass
         return total
 
-    def _note_bytes_locked(self, row: dict[str, Any]) -> int:
-        total = self._dir_bytes(str(row.get("video_id") or ""))
+    def _note_text_bytes(self, row: dict[str, Any]) -> int:
+        total = 0
         for column in (
             "note_json",
             "note_text",
@@ -826,104 +850,24 @@ class VideoStore:
             total += len(str(row.get(column) or "").encode("utf-8"))
         return total
 
-    def _delete_note_locked(self, video_id: str) -> int:
+    def _note_bytes_locked(self, row: dict[str, Any]) -> int:
+        return self._dir_bytes(str(row.get("video_id") or "")) + self._note_text_bytes(row)
+
+    def _delete_note_sql_locked(self, video_id: str) -> int:
         cursor = self._db.execute(
             "DELETE FROM video_notifications WHERE video_id = ?", (str(video_id),)
         )
         notifications_removed = int(cursor.rowcount or 0)
         self._db.execute("DELETE FROM video_notes WHERE video_id = ?", (str(video_id),))
+        return notifications_removed
+
+    def _delete_note_locked(self, video_id: str) -> int:
+        notifications_removed = self._delete_note_sql_locked(video_id)
         self._db.commit()
         self._remove_video_dir(video_id)
         return notifications_removed
 
-    def prune(
-        self,
-        *,
-        now: float | None = None,
-        retention_days: float = 30.0,
-        max_notes: int = 200,
-        max_notes_bytes: int = 1024 * 1024 * 1024,
-        jobs_retention_days: float = 30.0,
-    ) -> dict[str, int]:
-        """TTL + per-UMO LRU notes (no pinning), old terminal jobs, orphans.
-
-        ``retention_days`` (by ``last_used_at``) and ``jobs_retention_days``
-        are global. ``max_notes``/``max_notes_bytes`` apply to each UMO on its
-        own: only that UMO's least-recently-used notes are evicted, never
-        another UMO's notes.
-        """
-        moment = time.time() if now is None else float(now)
-        cutoff = moment - float(retention_days) * 86400.0
-        removed = 0
-        freed = 0
-        jobs_removed = 0
-        notifications_removed = 0
-        with self._lock:
-            rows = [
-                dict(row)
-                for row in self._db.execute(
-                    "SELECT * FROM video_notes ORDER BY last_used_at ASC, "
-                    "created_at ASC, video_id ASC"
-                )
-            ]
-            groups: dict[str, list[tuple[dict[str, Any], int]]] = {}
-            for row in rows:
-                if float(row.get("last_used_at") or 0.0) < cutoff:
-                    freed += self._note_bytes_locked(row)
-                    notifications_removed += self._delete_note_locked(str(row["video_id"]))
-                    removed += 1
-                else:
-                    groups.setdefault(str(row.get("umo") or ""), []).append(
-                        (row, self._note_bytes_locked(row))
-                    )
-            kept_notes = 0
-            # Each group is already in global LRU order (last_used_at ASC,
-            # created_at ASC, video_id ASC), so pop(0) is that UMO's oldest.
-            for group in groups.values():
-                total = sum(weight for _row, weight in group)
-                while group and (
-                    len(group) > int(max_notes) or total > int(max_notes_bytes)
-                ):
-                    row, weight = group.pop(0)
-                    total -= weight
-                    freed += weight
-                    notifications_removed += self._delete_note_locked(
-                        str(row["video_id"])
-                    )
-                    removed += 1
-                kept_notes += len(group)
-            jobs_cutoff = moment - float(jobs_retention_days) * 86400.0
-            cursor = self._db.execute(
-                "DELETE FROM video_jobs WHERE status NOT IN ('queued', 'running') "
-                "AND created_at < ?",
-                (jobs_cutoff,),
-            )
-            jobs_removed = int(cursor.rowcount or 0)
-            cursor = self._db.execute(
-                "DELETE FROM video_notifications "
-                "WHERE job_id NOT IN (SELECT job_id FROM video_jobs) "
-                "OR video_id NOT IN (SELECT video_id FROM video_notes)"
-            )
-            notifications_removed += int(cursor.rowcount or 0)
-            self._db.commit()
-            orphans = self._cleanup_orphans_locked()
-        return {
-            "notes_removed": removed,
-            "freed_bytes": freed,
-            "jobs_removed": jobs_removed,
-            "notifications_removed": notifications_removed,
-            "orphans_removed": orphans,
-            "kept_notes": kept_notes,
-        }
-
-    def cleanup_orphans(self) -> int:
-        with self._lock:
-            return self._cleanup_orphans_locked()
-
-    def _cleanup_orphans_locked(self) -> int:
-        root = self.video_dir
-        if not root.is_dir():
-            return 0
+    def _snapshot_known_video_refs_locked(self) -> tuple[set[str], set[str]]:
         known_ids: set[str] = set()
         known_files: set[str] = set()
         notes = list(
@@ -944,6 +888,125 @@ class VideoStore:
                         rel = str(frame.get("rel_path") or "").replace("\\", "/")
                         if rel:
                             known_files.add(rel)
+        return known_ids, known_files
+
+    def prune(
+        self,
+        *,
+        now: float | None = None,
+        retention_days: float = 30.0,
+        max_notes: int = 200,
+        max_notes_bytes: int = 1024 * 1024 * 1024,
+        jobs_retention_days: float = 30.0,
+    ) -> dict[str, int]:
+        """TTL + per-UMO LRU notes (no pinning), old terminal jobs, orphans.
+
+        AUD-063: Filesystem sizing (rglob/stat), directory removal (rmtree) and
+        orphan sweeps run outside ``self._lock`` so SQLite reads/writes never
+        stall behind disk traversal.
+        """
+        moment = time.time() if now is None else float(now)
+        cutoff = moment - float(retention_days) * 86400.0
+        removed = 0
+        freed = 0
+        jobs_removed = 0
+        notifications_removed = 0
+
+        # Phase 1: quick read-only snapshot of video_notes rows under lock.
+        with self._lock:
+            rows = [
+                dict(row)
+                for row in self._db.execute(
+                    "SELECT * FROM video_notes ORDER BY last_used_at ASC, "
+                    "created_at ASC, video_id ASC"
+                )
+            ]
+
+        # Phase 2: compute directory sizes outside self._lock.
+        weights: dict[str, int] = {
+            str(row.get("video_id") or ""): self._dir_bytes(str(row.get("video_id") or ""))
+            + self._note_text_bytes(row)
+            for row in rows
+        }
+
+        # Phase 3: compute victims and apply SQLite deletions in one lock acquisition.
+        victim_ids: list[str] = []
+        with self._lock:
+            live_rows = [
+                dict(row)
+                for row in self._db.execute(
+                    "SELECT video_id, umo, last_used_at, created_at FROM video_notes "
+                    "ORDER BY last_used_at ASC, created_at ASC, video_id ASC"
+                )
+            ]
+            groups: dict[str, list[tuple[str, int]]] = {}
+            for row in live_rows:
+                vid = str(row.get("video_id") or "")
+                weight = weights.get(vid, 0)
+                if float(row.get("last_used_at") or 0.0) < cutoff:
+                    freed += weight
+                    victim_ids.append(vid)
+                    removed += 1
+                else:
+                    groups.setdefault(str(row.get("umo") or ""), []).append((vid, weight))
+            kept_notes = 0
+            for group in groups.values():
+                total = sum(weight for _vid, weight in group)
+                while group and (
+                    len(group) > int(max_notes) or total > int(max_notes_bytes)
+                ):
+                    vid, weight = group.pop(0)
+                    total -= weight
+                    freed += weight
+                    victim_ids.append(vid)
+                    removed += 1
+                kept_notes += len(group)
+            for vid in victim_ids:
+                notifications_removed += self._delete_note_sql_locked(vid)
+            jobs_cutoff = moment - float(jobs_retention_days) * 86400.0
+            cursor = self._db.execute(
+                "DELETE FROM video_jobs WHERE status NOT IN ('queued', 'running') "
+                "AND created_at < ?",
+                (jobs_cutoff,),
+            )
+            jobs_removed = int(cursor.rowcount or 0)
+            cursor = self._db.execute(
+                "DELETE FROM video_notifications "
+                "WHERE job_id NOT IN (SELECT job_id FROM video_jobs) "
+                "OR video_id NOT IN (SELECT video_id FROM video_notes)"
+            )
+            notifications_removed += int(cursor.rowcount or 0)
+            self._db.commit()
+            known_ids, known_files = self._snapshot_known_video_refs_locked()
+
+        # Phase 4: remove deleted video dirs and orphan files outside self._lock.
+        for vid in victim_ids:
+            self._remove_video_dir(vid)
+        orphans = self._cleanup_orphans_fs(known_ids, known_files)
+        return {
+            "notes_removed": removed,
+            "freed_bytes": freed,
+            "jobs_removed": jobs_removed,
+            "notifications_removed": notifications_removed,
+            "orphans_removed": orphans,
+            "kept_notes": kept_notes,
+        }
+
+    def cleanup_orphans(self) -> int:
+        with self._lock:
+            known_ids, known_files = self._snapshot_known_video_refs_locked()
+        return self._cleanup_orphans_fs(known_ids, known_files)
+
+    def _cleanup_orphans_locked(self) -> int:
+        known_ids, known_files = self._snapshot_known_video_refs_locked()
+        return self._cleanup_orphans_fs(known_ids, known_files)
+
+    def _cleanup_orphans_fs(
+        self, known_ids: set[str], known_files: set[str]
+    ) -> int:
+        root = self.video_dir
+        if not root.is_dir():
+            return 0
         removed = 0
         try:
             entries = list(root.iterdir())
@@ -1005,8 +1068,8 @@ class VideoStore:
     def stats(self, *, now: float | None = None) -> dict[str, int]:
         with self._lock:
             notes = [dict(row) for row in self._db.execute("SELECT * FROM video_notes")]
-            total = sum(self._note_bytes_locked(note) for note in notes)
             jobs = int(
                 self._db.execute("SELECT COUNT(*) AS n FROM video_jobs").fetchone()["n"]
             )
-            return {"notes": len(notes), "bytes": total, "jobs": jobs}
+        total = sum(self._note_bytes_locked(note) for note in notes)
+        return {"notes": len(notes), "bytes": total, "jobs": jobs}
