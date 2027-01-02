@@ -2,7 +2,7 @@
 
 按需媒体记忆：归档对话中出现过的图片与视频证据，生成可检索的图片档案和视频笔记，让模型之后还能「想起」并查看它们。
 
-- 当前版本：**v0.7.1**
+- 当前版本：**v0.8.0**
 - 许可证：MIT License（见 [LICENSE](LICENSE)）
 - 包名：`astrbot_plugin_media_memory`
 
@@ -47,6 +47,7 @@
 | `remember_image` | 置顶/取消置顶/删除本会话的一张图片：`action="pin"`（缺省）/`"unpin"`/`"delete"`；置顶与删除默认仅管理员可做（`pin_admin_only` / `image_delete_admin_only` 可配置放开），置顶受上限约束 |
 | `watch_video` | 提交 B站视频或 QQ 视频附件做后台分析，立即返回（入队） |
 | `recall_video` | 按 `video_id` / 关键词 / 时间点取回本会话视频笔记与证据 |
+| `view_context_image` | 按群聊上下文占位符标注的 `ctximg_...` ID 查看近期未触发群图的临时原图（需开启 `context_image_view_enable`，默认关闭） |
 
 ## 关键配置
 

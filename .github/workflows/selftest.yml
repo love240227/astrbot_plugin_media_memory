@@ -35,3 +35,4 @@ jobs:
           python -X utf8 -B tests/video_pending_test.py
           python -X utf8 -B tests/video_worker_test.py
           python -X utf8 -B tests/video_notify_test.py
+          python -X utf8 -B tests/context_image_test.py
