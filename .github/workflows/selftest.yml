@@ -21,18 +21,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install "astrbot==4.30.5"
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-      - name: Run offline selftests
-        run: |
-          python -X utf8 -B tests/selftest.py
-          python -X utf8 -B tests/caption_core_test.py
-          python -X utf8 -B tests/store_caption_test.py
-          python -X utf8 -B tests/store_schema_test.py
-          python -X utf8 -B tests/store_quota_test.py
-          python -X utf8 -B tests/query_rewrite_test.py
-          python -X utf8 -B tests/semantic_recall_test.py
-          python -X utf8 -B tests/video_core_test.py
-          python -X utf8 -B tests/video_store_test.py
-          python -X utf8 -B tests/video_pending_test.py
-          python -X utf8 -B tests/video_worker_test.py
-          python -X utf8 -B tests/video_notify_test.py
-          python -X utf8 -B tests/context_image_test.py
+      - name: Compile check
+        run: python -X utf8 -B -m compileall -q .
+      - name: Run offline selftests (auto-discovered)
+        run: python -X utf8 -B tests/selftest.py

@@ -229,35 +229,51 @@ async def generate_caption(
     """Caption one archived image once with the session's current main provider.
 
     The provider is resolved through ``get_using_provider_async(umo)`` and its
-    id comes from ``provider.provider_config["id"]``. The single call carries
-    fixed prompts plus this one image path; it passes no ``tools`` and no
-    ``contexts`` (history). Provider errors, timeouts and unreadable model
-    output surface as ``CaptionError`` codes; nothing is logged or written here.
+    id comes from ``provider.provider_config["id"]``. One ``asyncio.wait_for``
+    timeout covers both that lookup and the ``llm_generate`` call. The single
+    call carries fixed prompts plus this one image path; it passes no ``tools``
+    and no ``contexts`` (history). Provider errors, timeouts and unreadable
+    model output surface as ``CaptionError`` codes; nothing is logged or
+    written here.
     """
     _require_positive_max_chars(max_chars)
-    try:
-        provider = await context.get_using_provider_async(umo)
-    except CaptionError:
-        raise
-    except Exception:  # noqa: BLE001 - do not leak provider/config details
-        raise CaptionError("provider_unavailable") from None
-    if provider is None:
-        raise CaptionError("provider_unavailable")
-    provider_id = _provider_id(provider)
-    if not provider_id:
-        raise CaptionError("provider_unavailable")
-    model_name = _provider_model(provider)
-    model_label = ":".join(part for part in (provider_id, model_name) if part)
 
-    kwargs = make_caption_request_kwargs(
-        chat_provider_id=provider_id,
-        image_path=image_path,
-    )
-    try:
-        response = await asyncio.wait_for(
-            context.llm_generate(**kwargs), timeout=timeout_seconds
+    async def _resolve_and_generate() -> tuple[Any, str]:
+        try:
+            provider = await context.get_using_provider_async(umo)
+        except (asyncio.TimeoutError, TimeoutError):
+            raise CaptionError("timeout") from None
+        except CaptionError:
+            raise
+        except Exception:  # noqa: BLE001 - do not leak provider/config details
+            raise CaptionError("provider_unavailable") from None
+        if provider is None:
+            raise CaptionError("provider_unavailable")
+        provider_id = _provider_id(provider)
+        if not provider_id:
+            raise CaptionError("provider_unavailable")
+        model_name = _provider_model(provider)
+        model_label = ":".join(part for part in (provider_id, model_name) if part)
+
+        kwargs = make_caption_request_kwargs(
+            chat_provider_id=provider_id,
+            image_path=image_path,
         )
-    except asyncio.TimeoutError:
+        try:
+            response = await context.llm_generate(**kwargs)
+        except (asyncio.TimeoutError, TimeoutError):
+            raise CaptionError("timeout") from None
+        except CaptionError:
+            raise
+        except Exception:  # noqa: BLE001 - map to a coarse code without the body
+            raise CaptionError("llm_error") from None
+        return response, model_label
+
+    try:
+        response, model_label = await asyncio.wait_for(
+            _resolve_and_generate(), timeout=timeout_seconds
+        )
+    except (asyncio.TimeoutError, TimeoutError):
         raise CaptionError("timeout") from None
     except CaptionError:
         raise

@@ -855,6 +855,44 @@ class VideoStoreTests(unittest.TestCase):
         self.assertIsNotNone(self.vs.get_note("umo-a", vid2))
         self.assertTrue(tmp_keep.exists() and archive_keep.exists() and outside_keep.exists())
 
+    def test_empty_video_notes_skips_orphan_cleanup_with_warning(self) -> None:
+        from astrbot_plugin_media_memory.core import video_store as vs_mod
+
+        orphan_dir = self.vs.video_dir / "vid_preserved" / "frames"
+        orphan_dir.mkdir(parents=True)
+        frame_file = orphan_dir / "f1.jpg"
+        frame_file.write_bytes(b"preserved frame bytes")
+        stray_file = self.vs.video_dir / "stray.bin"
+        stray_file.write_bytes(b"stray bytes")
+
+        # Direct cleanup_orphans skips deletion and logs WARNING when video_notes is empty.
+        with self.assertLogs(vs_mod.logger, level="WARNING") as logs:
+            removed = self.vs.cleanup_orphans()
+        self.assertEqual(removed, 0)
+        self.assertTrue(
+            any("video orphan cleanup skipped" in line and "video_notes table is empty" in line for line in logs.output),
+            logs.output,
+        )
+        self.assertTrue(frame_file.is_file())
+        self.assertTrue(stray_file.is_file())
+
+        # prune() also skips orphan deletion when video_notes is empty.
+        with self.assertLogs(vs_mod.logger, level="WARNING") as prune_logs:
+            summary = self.vs.prune()
+        self.assertEqual(summary["orphans_removed"], 0)
+        self.assertTrue(any("video orphan cleanup skipped" in line for line in prune_logs.output))
+        self.assertTrue(frame_file.is_file())
+        self.assertTrue(stray_file.is_file())
+
+        # Once a valid note exists in video_notes, orphans are cleaned normally.
+        _, note = self._make_note(source_key="url:nonempty", frame_sizes=(16,))
+        cleaned = self.vs.cleanup_orphans()
+        self.assertGreaterEqual(cleaned, 2)
+        self.assertFalse(frame_file.exists())
+        self.assertFalse(stray_file.exists())
+        for frame in json.loads(note["frames_json"]):
+            self.assertTrue((self.root / frame["rel_path"]).is_file())
+
     def test_clear_video_tmp_and_job_tmp_safety(self) -> None:
         keep_outside = self.root / "keep.bin"
         keep_outside.write_bytes(b"keep")

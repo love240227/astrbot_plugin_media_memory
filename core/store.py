@@ -156,7 +156,10 @@ class MediaStore:
 
     Files are immutable originals under ``archive/``. The database is the
     metadata source of truth; a file without a row is an orphan and may be
-    removed after a restart. No cross-UMO deduplication is performed.
+    removed after a restart, except when the ``images`` table is empty while
+    ``archive/`` still holds archive files (empty-DB guard: skip deletion and
+    log WARNING to prevent data loss on abnormal/empty-DB startup). No
+    cross-UMO deduplication is performed.
 
     ``max_images``/``max_bytes`` are per-UMO quotas (LRU eviction of that
     UMO's oldest unpinned rows only). ``max_total_images``/``max_total_bytes``
@@ -344,19 +347,37 @@ class MediaStore:
             if name not in columns:
                 self._db.execute(f"ALTER TABLE images ADD COLUMN {name} {definition}")
 
-    def _cleanup_orphans_locked(self) -> None:
+    def _cleanup_orphans_locked(self) -> int:
         known: set[str] = set()
+        row_count = 0
         for row in self._db.execute("SELECT blob_rel FROM images"):
+            row_count += 1
             known.add(str(row["blob_rel"]).replace("\\", "/"))
-        for path in self.archive_dir.iterdir():
-            if not path.is_file():
-                continue
+        try:
+            files = [p for p in self.archive_dir.iterdir() if p.is_file()]
+        except OSError:
+            return 0
+        if not files:
+            return 0
+        archive_files = [p for p in files if not p.name.endswith(".tmp")]
+        if row_count == 0 and archive_files:
+            logger.warning(
+                "[media_memory] archive orphan cleanup skipped: images table is empty "
+                "(0 rows) while archive/ still contains %d file(s); preserving files "
+                "to prevent data loss on empty/restored DB startup",
+                len(archive_files),
+            )
+            return 0
+        removed = 0
+        for path in files:
             rel = path.relative_to(self.data_dir).as_posix()
             if path.name.endswith(".tmp") or rel not in known:
                 try:
                     path.unlink()
+                    removed += 1
                 except OSError:
                     pass
+        return removed
 
     def close(self) -> None:
         with self._lock:
