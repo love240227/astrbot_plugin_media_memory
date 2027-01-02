@@ -86,6 +86,10 @@ class MediaConfig:
     video_max_transcript_chars: int = 20000
     video_pending_ttl_s: float = 300.0
     video_pending_max: int = 20
+    context_image_view_enable: bool = False
+    context_image_pending_ttl_s: int = 600
+    context_image_pending_max: int = 20
+    context_image_pending_max_mb: int = 64
 
     @classmethod
     def from_config(cls, raw: Any = None) -> "MediaConfig":
@@ -328,6 +332,34 @@ class MediaConfig:
                 1,
                 200,
             ),
+            context_image_view_enable=bool(
+                _value(
+                    raw,
+                    "context_image_view_enable",
+                    default.context_image_view_enable,
+                )
+            ),
+            context_image_pending_ttl_s=_bounded_int(
+                raw,
+                "context_image_pending_ttl_s",
+                default.context_image_pending_ttl_s,
+                30,
+                3600,
+            ),
+            context_image_pending_max=_bounded_int(
+                raw,
+                "context_image_pending_max",
+                default.context_image_pending_max,
+                1,
+                200,
+            ),
+            context_image_pending_max_mb=_bounded_int(
+                raw,
+                "context_image_pending_max_mb",
+                default.context_image_pending_max_mb,
+                1,
+                1024,
+            ),
         )
 
     @property
@@ -357,3 +389,7 @@ class MediaConfig:
     @property
     def video_max_notes_bytes(self) -> int:
         return self.video_max_notes_mb * 1024 * 1024
+
+    @property
+    def context_image_pending_max_bytes(self) -> int:
+        return self.context_image_pending_max_mb * 1024 * 1024
