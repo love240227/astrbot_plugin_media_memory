@@ -21,6 +21,7 @@ paths resolved inside those two roots.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import secrets
 import shutil
@@ -30,6 +31,8 @@ from pathlib import Path
 from typing import Any
 
 from .store import VIDEO_SCHEMA_SQL
+
+logger = logging.getLogger(__name__)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _JOB_UPDATE_FIELDS = {
@@ -1011,6 +1014,30 @@ class VideoStore:
         try:
             entries = list(root.iterdir())
         except OSError:
+            return 0
+        if not entries:
+            return 0
+        if not known_ids:
+            file_count = 0
+            for entry in entries:
+                try:
+                    if entry.is_symlink() or entry.is_file():
+                        file_count += 1
+                    elif entry.is_dir():
+                        file_count += sum(
+                            1
+                            for item in entry.rglob("*")
+                            if item.is_file() or item.is_symlink()
+                        )
+                except OSError:
+                    continue
+            logger.warning(
+                "[media_memory] video orphan cleanup skipped: video_notes table is empty "
+                "(0 rows) while video/ still contains %d entry/entries (%d file(s)); "
+                "preserving files to prevent data loss on empty/restored DB startup",
+                len(entries),
+                file_count,
+            )
             return 0
         for entry in entries:
             try:

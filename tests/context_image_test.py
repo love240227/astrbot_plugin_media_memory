@@ -371,6 +371,38 @@ class PluginContextImageTests(unittest.IsolatedAsyncioTestCase):
             if pending_dir.exists():
                 self.assertEqual(list(pending_dir.iterdir()), [])
 
+    async def test_view_context_image_anonymizes_numeric_qq_sender_name(self) -> None:
+        # AUD-053: if sender_name fell back to raw numeric QQ, never expose it to LLM.
+        p = self._make_plugin(enable=True)
+        await p.initialize()
+        try:
+            img_comp = Image(file=str(self.img_file))
+            img_comp.path = str(self.img_file)
+            ev_img = _FakeEvent(
+                message_id="qq-fallback-1",
+                sender_id="1000000001",
+                sender_name="1000000001",
+                components=[img_comp],
+                woken=False,
+            )
+            await p.remember_recent_context_image(ev_img)
+            entries = p.context_image_pending.unbound_for_umo("snowluma:GroupMessage:1000000001")
+            self.assertEqual(len(entries), 1)
+            ev_ask = _FakeEvent(
+                message_id="qq-ask-1",
+                sender_id="1000000002",
+                sender_name="群友乙",
+                woken=True,
+                components=[Plain("看图")],
+            )
+            res = await p.view_context_image(ev_ask, image_id=entries[0].ctx_id)
+            self.assertIsInstance(res, CallToolResult)
+            head_txt = res.content[0].text
+            self.assertNotIn("1000000001", head_txt)
+            self.assertIn("发送人：群成员", head_txt)
+        finally:
+            await p.terminate()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

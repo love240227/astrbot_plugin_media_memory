@@ -198,12 +198,14 @@ class FakeContext:
         *,
         provider: object = _UNSET,
         provider_error: BaseException | None = None,
+        provider_delay: float = 0.0,
         response: object = _UNSET,
         generate_error: BaseException | None = None,
         delay: float = 0.0,
     ) -> None:
         self.provider = FakeProvider() if provider is _UNSET else provider
         self.provider_error = provider_error
+        self.provider_delay = provider_delay
         self.response = (
             SimpleNamespace(
                 completion_text=raw_json(), text="TEXT_FALLBACK_MUST_NOT_WIN"
@@ -218,6 +220,8 @@ class FakeContext:
 
     async def get_using_provider_async(self, umo: object = None) -> object:
         self.provider_umos.append(umo)
+        if self.provider_delay:
+            await asyncio.sleep(self.provider_delay)
         if self.provider_error is not None:
             raise self.provider_error
         return self.provider
@@ -406,6 +410,23 @@ class GenerateCaptionTests(unittest.IsolatedAsyncioTestCase):
         context = FakeContext(generate_error=TimeoutError("inner"))
         exc = await self._code_of(context)
         self.assertEqual(exc.code, "timeout")
+
+    async def test_provider_lookup_hang_is_covered_by_wait_for_timeout(self) -> None:
+        # AUD-061: hanging get_using_provider_async must time out within wait_for.
+        context = FakeContext(provider_delay=5.0)
+        started = asyncio.get_running_loop().time()
+        exc = await self._code_of(context, timeout_seconds=0.05)
+        elapsed = asyncio.get_running_loop().time() - started
+        self.assertEqual(exc.code, "timeout")
+        self.assertEqual(context.provider_umos, [UMO])
+        self.assertEqual(context.calls, [])
+        self.assertLess(elapsed, 1.0)
+
+    async def test_provider_lookup_timeout_error_maps_to_timeout(self) -> None:
+        context = FakeContext(provider_error=TimeoutError("provider timeout"))
+        exc = await self._code_of(context)
+        self.assertEqual(exc.code, "timeout")
+        self.assertEqual(context.calls, [])
 
     async def test_request_kwargs_helper_is_pure_tool_free_and_fresh(self) -> None:
         first = make_caption_request_kwargs(

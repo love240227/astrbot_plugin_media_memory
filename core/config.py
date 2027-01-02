@@ -35,6 +35,7 @@ class MediaConfig:
     enabled: bool = True
     service_url: str = "http://127.0.0.1:8770"
     ocr_timeout_seconds: float = 20.0
+    ocr_max_concurrency: int = 2
     retention_days: float = 30.0
     max_images: int = 500
     max_images_mb: int = 500
@@ -56,6 +57,7 @@ class MediaConfig:
     recall_candidates: int = 3
     caption_enabled: bool = True
     caption_timeout_seconds: float = 30.0
+    caption_max_concurrency: int = 3
     max_caption_chars: int = 400
     caption_retry_after_seconds: float = 300.0
     query_rewrite_enabled: bool = True
@@ -100,6 +102,9 @@ class MediaConfig:
             service_url=str(_value(raw, "service_url", default.service_url)).rstrip("/"),
             ocr_timeout_seconds=_bounded_float(
                 raw, "ocr_timeout_seconds", default.ocr_timeout_seconds, 1.0, 120.0
+            ),
+            ocr_max_concurrency=_bounded_int(
+                raw, "ocr_max_concurrency", default.ocr_max_concurrency, 1, 8
             ),
             retention_days=_bounded_float(
                 raw, "retention_days", default.retention_days, 0.1, 3650.0
@@ -159,6 +164,13 @@ class MediaConfig:
                 default.caption_timeout_seconds,
                 3.0,
                 180.0,
+            ),
+            caption_max_concurrency=_bounded_int(
+                raw,
+                "caption_max_concurrency",
+                default.caption_max_concurrency,
+                1,
+                8,
             ),
             max_caption_chars=_bounded_int(
                 raw, "max_caption_chars", default.max_caption_chars, 80, 2_000

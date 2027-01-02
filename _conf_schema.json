@@ -14,6 +14,11 @@
     "default": 20.0,
     "description": "单张 OCR 的 HTTP 等待上限（秒）"
   },
+  "ocr_max_concurrency": {
+    "type": "int",
+    "default": 2,
+    "description": "全局同时执行的本地 OCR 最大并发数（1~8）；避免多会话同时 OCR 占满共享线程池"
+  },
   "retention_days": {
     "type": "float",
     "default": 30.0,
@@ -117,7 +122,12 @@
   "caption_timeout_seconds": {
     "type": "float",
     "default": 30.0,
-    "description": "单张图片短描述调用的等待上限（秒）；超时只标记描述失败"
+    "description": "单张图片短描述调用的等待上限（秒，含获取当前会话 provider 与模型生成）；超时只标记描述失败"
+  },
+  "caption_max_concurrency": {
+    "type": "int",
+    "default": 3,
+    "description": "后台图片短描述的最大并发数（1~8）；避免单次 provider 卡慢阻塞其他会话短描述"
   },
   "max_caption_chars": {
     "type": "int",

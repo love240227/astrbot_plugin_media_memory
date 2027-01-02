@@ -7,10 +7,14 @@ No AstrBot process, network, real OCR service, or user data is touched.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import io
+import json
+import re
 import shutil
+import subprocess
 import sys
 import time
 import unittest
@@ -809,16 +813,366 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         finally:
             oc._NO_PROXY_OPENER.open = orig_open
 
+    async def test_recall_image_metadata_omits_sender_qq(self) -> None:
+        # AUD-053: sender_id stays in local SQLite, but never enters LLM tool output.
+        sender_qq = "1000000001"
+        ev = FakeEvent(
+            [image_component(self.source)],
+            umo="snowluma:GroupMessage:1000000002",
+            sender_id=sender_qq,
+        )
+        req = SimpleNamespace(extra_user_content_parts=[], image_urls=[])
+        await self.plugin.archive_triggered_images(ev, req)
+        record = self.plugin.store.latest("snowluma:GroupMessage:1000000002")
+        self.assertIsNotNone(record)
+        self.assertEqual(record["sender_id"], sender_qq)
+
+        recalled = await self.plugin.recall_image(
+            FakeEvent([], umo="snowluma:GroupMessage:1000000002", sender_id="1000000003"),
+            image_id=record["image_id"],
+        )
+        self.assertIsInstance(recalled, CallToolResult)
+        meta_text = recalled.content[0].text
+        self.assertIn(record["image_id"], meta_text)
+        self.assertIn("来源：当前消息", meta_text)
+        self.assertNotIn(sender_qq, meta_text)
+        self.assertNotIn("发送者=", meta_text)
+
+    async def test_caption_concurrency_does_not_block_other_sessions(self) -> None:
+        # AUD-061: caption pool > 1 prevents a stalled session from blocking other UMOs.
+        from astrbot_plugin_media_memory.core.config import MediaConfig
+
+        cfg_default = MediaConfig.from_config({})
+        self.assertEqual(cfg_default.caption_max_concurrency, 3)
+        self.assertEqual(MediaConfig.from_config({"caption_max_concurrency": 0}).caption_max_concurrency, 1)
+        self.assertEqual(MediaConfig.from_config({"caption_max_concurrency": 99}).caption_max_concurrency, 8)
+        schema = json.loads((HERE / "_conf_schema.json").read_text(encoding="utf-8"))
+        self.assertEqual(schema["caption_max_concurrency"]["default"], 3)
+        self.assertEqual(schema["caption_max_concurrency"]["type"], "int")
+
+        await self._new_plugin(caption_enabled=True, caption_max_concurrency=2)
+        await self.plugin.initialize()
+
+        block_a = asyncio.Event()
+        entered_a = asyncio.Event()
+        in_flight = 0
+        peak_in_flight = 0
+
+        async def _gen(_ctx, *, umo: str, **_kw) -> CaptionResult:
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                if umo == "umo-slow":
+                    entered_a.set()
+                    await block_a.wait()
+                else:
+                    await asyncio.sleep(0.02)
+                return CaptionResult(
+                    text=f"主体：{umo} 的图；场景：测试；显著文字/符号：无；不确定：无",
+                    model="fake:vision",
+                )
+            finally:
+                in_flight -= 1
+
+        self.plugin._caption_generator = _gen
+        img_a = self.root / "cap_a.png"
+        img_b = self.root / "cap_b.png"
+        img_c = self.root / "cap_c.png"
+        img_a.write_bytes(image_bytes((64, 48), "red"))
+        img_b.write_bytes(image_bytes((64, 48), "green"))
+        img_c.write_bytes(image_bytes((64, 48), "blue"))
+
+        ev_a, _ = await self._event([img_a], umo="umo-slow")
+        ev_b, _ = await self._event([img_b], umo="umo-fast-1")
+        ev_c, _ = await self._event([img_c], umo="umo-fast-2")
+
+        await self.plugin.schedule_archived_captions(ev_a)
+        await asyncio.wait_for(entered_a.wait(), timeout=1.0)
+
+        # While umo-slow is still blocked, umo-fast-1 and umo-fast-2 must finish cleanly.
+        await self.plugin.schedule_archived_captions(ev_b)
+        await self.plugin.schedule_archived_captions(ev_c)
+
+        rec_b = self.plugin.store.latest("umo-fast-1")
+        rec_c = self.plugin.store.latest("umo-fast-2")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            rb = self.plugin.store.get("umo-fast-1", rec_b["image_id"])
+            rc = self.plugin.store.get("umo-fast-2", rec_c["image_id"])
+            if rb["caption_status"] == "ready" and rc["caption_status"] == "ready":
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(
+            self.plugin.store.get("umo-fast-1", rec_b["image_id"])["caption_status"],
+            "ready",
+        )
+        self.assertEqual(
+            self.plugin.store.get("umo-fast-2", rec_c["image_id"])["caption_status"],
+            "ready",
+        )
+        # Release umo-slow and wait for all tasks to drain.
+        block_a.set()
+        await self._wait_caption_jobs()
+        self.assertLessEqual(peak_in_flight, 2)
+        self.assertEqual(peak_in_flight, 2)
+
+    async def test_ocr_concurrency_cap_coalescing_and_lock_cleanup(self) -> None:
+        # AUD-062: bounded global OCR concurrency + ref-counted lock dict cleanup.
+        from astrbot_plugin_media_memory.core.config import MediaConfig
+
+        cfg_default = MediaConfig.from_config({})
+        self.assertEqual(cfg_default.ocr_max_concurrency, 2)
+        self.assertEqual(MediaConfig.from_config({"ocr_max_concurrency": 0}).ocr_max_concurrency, 1)
+        self.assertEqual(MediaConfig.from_config({"ocr_max_concurrency": 99}).ocr_max_concurrency, 8)
+        schema = json.loads((HERE / "_conf_schema.json").read_text(encoding="utf-8"))
+        self.assertEqual(schema["ocr_max_concurrency"]["default"], 2)
+        self.assertEqual(schema["ocr_max_concurrency"]["type"], "int")
+
+        class _SlowOcr:
+            def __init__(self, *, delay: float = 0.05, fail: bool = False) -> None:
+                self.delay = delay
+                self.fail = fail
+                self.calls = 0
+                self.in_flight = 0
+                self.peak = 0
+
+            async def ocr(self, raw: bytes) -> dict:
+                self.calls += 1
+                self.in_flight += 1
+                self.peak = max(self.peak, self.in_flight)
+                try:
+                    await asyncio.sleep(self.delay)
+                    if self.fail:
+                        raise OcrUnavailable("ocr_unavailable")
+                    return {
+                        "ok": True,
+                        "text": f"识别结果 {self.calls}",
+                        "engine": {"name": "slow-ocr", "version": "1"},
+                    }
+                finally:
+                    self.in_flight -= 1
+
+            async def health(self) -> dict:
+                return {"ok": True}
+
+        slow_ocr = _SlowOcr(delay=0.05)
+        await self._new_plugin(ocr_max_concurrency=2)
+        self.plugin.ocr = slow_ocr
+        await self.plugin.initialize()
+
+        # 6 distinct images triggered concurrently -> peak OCR concurrency must be capped at 2.
+        colors = ("red", "green", "blue", "yellow", "cyan", "magenta")
+        image_ids: list[str] = []
+        for idx, color in enumerate(colors):
+            p = self.root / f"ocr_{idx}.png"
+            p.write_bytes(image_bytes((64, 48), color))
+            ev, _ = await self._event([p], umo="umo-ocr")
+            image_ids.append(ev.get_extra("_media_memory_turn_v1")["ids"][0])
+
+        results = await asyncio.gather(
+            *[
+                self.plugin.read_image_text(FakeEvent([], umo="umo-ocr"), image_id=iid)
+                for iid in image_ids
+            ]
+        )
+        self.assertEqual(len(results), 6)
+        self.assertEqual(slow_ocr.calls, 6)
+        self.assertEqual(slow_ocr.peak, 2)
+        # Lock dict must have zero leaked entries once all calls finish.
+        self.assertEqual(len(self.plugin._ocr_locks), 0)
+        self.assertEqual(len(self.plugin._ocr_lock_refs), 0)
+
+        # Same-image concurrent calls coalesce to 1 OCR request and clean up locks.
+        slow_ocr.calls = 0
+        slow_ocr.peak = 0
+        same_path = self.root / "ocr_same.png"
+        same_path.write_bytes(image_bytes((64, 48), "orange"))
+        ev_same, _ = await self._event([same_path], umo="umo-ocr")
+        same_id = ev_same.get_extra("_media_memory_turn_v1")["ids"][0]
+        coalesced = await asyncio.gather(
+            *[
+                self.plugin.read_image_text(FakeEvent([], umo="umo-ocr"), image_id=same_id)
+                for _ in range(4)
+            ]
+        )
+        self.assertEqual(slow_ocr.calls, 1)
+        for text in coalesced:
+            self.assertIn("识别结果", text)
+        self.assertEqual(len(self.plugin._ocr_locks), 0)
+        self.assertEqual(len(self.plugin._ocr_lock_refs), 0)
+
+        # Failure path must also release and evict the per-image lock.
+        slow_ocr.fail = True
+        fail_path = self.root / "ocr_fail.png"
+        fail_path.write_bytes(image_bytes((64, 48), "purple"))
+        ev_fail, _ = await self._event([fail_path], umo="umo-ocr")
+        fail_id = ev_fail.get_extra("_media_memory_turn_v1")["ids"][0]
+        failed_msg = await self.plugin.read_image_text(
+            FakeEvent([], umo="umo-ocr"), image_id=fail_id
+        )
+        self.assertIn("OCR 不可用", failed_msg)
+        self.assertEqual(len(self.plugin._ocr_locks), 0)
+        self.assertEqual(len(self.plugin._ocr_lock_refs), 0)
+
+
+_TESTS_DIR = Path(__file__).resolve().parent
+_EXCLUDED_TEST_PREFIXES = ("_", "live_", "e2e_")
+_MIN_TOTAL_OFFLINE_TESTS = 280
+_RAN_TESTS_RE = re.compile(r"Ran (\d+) tests?\b")
+
+
+def discover_offline_test_files(tests_dir: Path = _TESTS_DIR) -> list[Path]:
+    """Auto-discover all offline test scripts under tests/ (excluding selftest.py itself)."""
+    files: list[Path] = []
+    for path in sorted(tests_dir.glob("*.py")):
+        name = path.name
+        if name == "selftest.py":
+            continue
+        if name.startswith(_EXCLUDED_TEST_PREFIXES):
+            continue
+        if name.startswith("test_") or name.endswith("_test.py"):
+            files.append(path)
+    return files
+
+
+def inspect_test_file_ast(path: Path) -> dict[str, object]:
+    """Inspect a test file AST for class test counts, stray top-level tests, and duplicates."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    top_level_tests = [
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test_")
+    ]
+    class_test_count = 0
+    duplicates: list[tuple[str, str]] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            seen: set[str] = set()
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test_"):
+                    if child.name in seen:
+                        duplicates.append((node.name, child.name))
+                    seen.add(child.name)
+                    class_test_count += 1
+    return {
+        "class_test_count": class_test_count,
+        "top_level_tests": top_level_tests,
+        "duplicates": duplicates,
+    }
+
+
+class TestDiscoveryContractTests(unittest.TestCase):
+    """AUD-075: guard against unregistered test files or silently dropped test functions."""
+
+    def test_all_offline_test_files_are_discovered_and_have_no_silent_drops(self) -> None:
+        discovered = discover_offline_test_files(_TESTS_DIR)
+        self.assertGreaterEqual(len(discovered), 12)
+        all_files = [Path(__file__).resolve(), *discovered]
+        discovered_names = {p.name for p in all_files}
+
+        # Every non-helper/non-live Python file in tests/ that defines test_* must be discovered.
+        for candidate in sorted(_TESTS_DIR.glob("*.py")):
+            if candidate.name.startswith(_EXCLUDED_TEST_PREFIXES):
+                continue
+            info = inspect_test_file_ast(candidate)
+            has_tests = int(info["class_test_count"]) > 0 or bool(info["top_level_tests"])
+            if has_tests:
+                self.assertIn(
+                    candidate.name,
+                    discovered_names,
+                    f"{candidate.name} defines tests but is not matched by auto-discovery",
+                )
+
+        # Every discovered file must define >=1 unittest method, 0 stray top-level test_*, 0 duplicates.
+        total_defined = 0
+        for path in all_files:
+            info = inspect_test_file_ast(path)
+            with self.subTest(file=path.name):
+                self.assertEqual(
+                    info["top_level_tests"],
+                    [],
+                    f"stray top-level test_* functions are ignored by unittest: {info['top_level_tests']}",
+                )
+                self.assertEqual(
+                    info["duplicates"],
+                    [],
+                    f"duplicate test method names shadow earlier tests: {info['duplicates']}",
+                )
+                self.assertGreater(int(info["class_test_count"]), 0)
+            total_defined += int(info["class_test_count"])
+        self.assertGreaterEqual(total_defined, _MIN_TOTAL_OFFLINE_TESTS)
+
+    def test_ci_workflow_uses_selftest_auto_discovery(self) -> None:
+        workflow = (HERE / ".github" / "workflows" / "selftest.yml").read_text(encoding="utf-8")
+        self.assertIn("tests/selftest.py", workflow)
+        self.assertNotIn("--self-only", workflow)
+
+
+def _run_sibling_test_file(path: Path) -> tuple[bool, int, str]:
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", "-B", str(path)],
+        cwd=str(HERE),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    matches = _RAN_TESTS_RE.findall(combined)
+    ran = int(matches[-1]) if matches else 0
+    ok = proc.returncode == 0
+    return ok, ran, combined
+
 
 async def _main() -> int:
+    self_only = "--self-only" in sys.argv[1:]
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
 
     def _run() -> unittest.result.TestResult:
         return unittest.TextTestRunner(verbosity=2).run(suite)
 
     result = await asyncio.to_thread(_run)
-    print(f"EXIT {'PASS' if result.wasSuccessful() else 'FAIL'} tests={result.testsRun}")
-    return 0 if result.wasSuccessful() else 1
+    self_info = inspect_test_file_ast(Path(__file__).resolve())
+    expected_self = int(self_info["class_test_count"])
+    if result.testsRun != expected_self or self_info["top_level_tests"] or self_info["duplicates"]:
+        print(
+            f"EXIT FAIL selftest.py count mismatch: ran={result.testsRun} expected={expected_self} "
+            f"top_level={self_info['top_level_tests']} duplicates={self_info['duplicates']}"
+        )
+        return 1
+    if not result.wasSuccessful():
+        print(f"EXIT FAIL tests={result.testsRun}")
+        return 1
+    if self_only:
+        print(f"EXIT PASS files=1 tests={result.testsRun}")
+        return 0
+
+    sibling_files = discover_offline_test_files(_TESTS_DIR)
+    total_tests = result.testsRun
+    failures: list[str] = []
+    for path in sibling_files:
+        expected = int(inspect_test_file_ast(path)["class_test_count"])
+        ok, ran, output = await asyncio.to_thread(_run_sibling_test_file, path)
+        if not ok or ran != expected:
+            failures.append(f"{path.name} (ok={ok}, ran={ran}, expected={expected})")
+            print(f"FAIL {path.name} ran={ran} expected={expected}")
+            print(output)
+        else:
+            total_tests += ran
+            print(f"PASS {path.name} tests={ran}")
+
+    if failures:
+        print(f"EXIT FAIL failed_files={len(failures)} tests={total_tests}")
+        return 1
+    if total_tests < _MIN_TOTAL_OFFLINE_TESTS:
+        print(
+            f"EXIT FAIL total tests {total_tests} below floor {_MIN_TOTAL_OFFLINE_TESTS}"
+        )
+        return 1
+    print(f"EXIT PASS files={1 + len(sibling_files)} tests={total_tests}")
+    return 0
 
 
 if __name__ == "__main__":

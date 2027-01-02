@@ -1813,7 +1813,9 @@ class VideoWorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(job["error_code"], "interrupted_by_restart")
             self.assertIsNotNone(job["finished_at"])
         self.assertEqual(list((h2.plugin.store.data_dir / "video_tmp").iterdir()), [])
-        self.assertFalse(orphan_dir.exists())
+        # AUD-043: video_notes is empty (0 rows), so startup orphan cleanup preserves video/ files.
+        self.assertTrue(orphan_dir.exists())
+        self.assertTrue((orphan_dir / "x.jpg").is_file())
         self.assertTrue(keep_outside.exists())
         self.assertIsNone(h2.plugin.video_store.latest_note("umo-restart"))
 

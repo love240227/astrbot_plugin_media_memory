@@ -2,7 +2,7 @@
 
 按需媒体记忆：归档对话中出现过的图片与视频证据，生成可检索的图片档案和视频笔记，让模型之后还能「想起」并查看它们。
 
-- 当前版本：**v0.8.0**
+- 当前版本：**v0.8.1**
 - 许可证：MIT License（见 [LICENSE](LICENSE)）
 - 包名：`astrbot_plugin_media_memory`
 
@@ -55,13 +55,13 @@
 |---|---|---|
 | `enabled` | `true` | 总开关 |
 | `service_url` | `http://127.0.0.1:8770` | OCR / 视频分析服务地址 |
-| `ocr_timeout_seconds` | 见配置页 | 单张 OCR 等待上限 |
+| `ocr_timeout_seconds` / `ocr_max_concurrency` | `20` / `2` | 单张 OCR 等待上限（秒）/ 全局 OCR 最大并发数（1~8） |
 | `retention_days` / `max_images` / `max_images_mb` | `30` / `500` / `500` | 未置顶图片的保留天数；**每个会话**最多保留的图片条数/体积（MB）；满时只清本会话最久未用的未置顶图 |
 | `max_total_images` / `max_total_mb` | `2000` / `2000` | 全库图片总条数/总体积封顶（0=不限）；只在新增归档时检查，超限返回 `quota_full`，**不会跨会话淘汰**旧图 |
 | `pin_max_per_umo` / `pin_max_total` | `50` / `200` | 每会话 / 全库最多置顶张数（0=不限）；只拒绝新增置顶，历史置顶保留 |
 | `pin_admin_only` / `image_delete_admin_only` | `true` / `true` | 置顶/取消置顶、删除默认仅管理员可做；设为 `false` 放开给所有成员（仍受上限约束） |
 | `max_archive_mb` / `max_image_pixels` | 见配置页 | 单张可归档图片的大小/像素上限 |
-| `caption_enabled` | `true` | 是否为归档图片自动生成模型短描述 |
+| `caption_enabled` / `caption_max_concurrency` | `true` / `3` | 是否为归档图片自动生成模型短描述；后台短描述并发上限（1~8） |
 | `query_rewrite_enabled` / `semantic_recall_enabled` | 见配置页 | 关键词搜不到时的兜底（同义改写 / 语义候选） |
 | `video_enabled` | `true` | 视频分析总开关 |
 | `video_extractor_url` | `http://127.0.0.1:8765` | 内容提取器地址 |
@@ -78,25 +78,17 @@
 
 ```powershell
 python -m pip install "astrbot==4.30.5"
+python -X utf8 -B -m compileall -q .
 python -X utf8 -B tests/selftest.py
-python -X utf8 -B tests/caption_core_test.py
-python -X utf8 -B tests/store_caption_test.py
-python -X utf8 -B tests/store_schema_test.py
-python -X utf8 -B tests/store_quota_test.py
-python -X utf8 -B tests/query_rewrite_test.py
-python -X utf8 -B tests/semantic_recall_test.py
-python -X utf8 -B tests/video_core_test.py
-python -X utf8 -B tests/video_store_test.py
-python -X utf8 -B tests/video_pending_test.py
-python -X utf8 -B tests/video_worker_test.py
-python -X utf8 -B tests/video_notify_test.py
 ```
 
-上述 12 个离线脚本（共 268 条用例）在 CI 中全部运行；`tests/live_ocr_check.py` 需要真实 OCR 服务，不在 CI 中运行。
+`tests/selftest.py` 会自动发现并运行 `tests/` 下全部离线测试脚本（`selftest.py` 及所有 `*_test.py` / `test_*.py`，排除 `_*`/`live_*`/`e2e_*`），并校对每个脚本定义与执行的用例数一致；`tests/live_ocr_check.py` 需要真实 OCR 服务，不在 CI 中运行。也可加 `--self-only` 只跑 `tests/selftest.py` 自身用例，或单独运行任意 `tests/*_test.py`。
 
 ## 数据与隐私
 
 - 数据目录：`AstrBot/data/plugin_data/astrbot_plugin_media_memory/`（`media.sqlite3`、图片原件、视频笔记/关键帧等）。**按 UMO 会话隔离**，不同会话不共享文件与索引。
+- 本地 SQLite 仅在本地记录 `sender_id` / `requested_sender_id` 等元数据；送入云端 LLM 的工具返回（如 `recall_image`、`view_context_image`、`recall_video`）不包含原始 QQ 号。
+- 启动孤儿文件清理在数据库对应表（`images` / `video_notes`）为空而磁盘目录非空时会跳过删除并记录 `WARNING`，防止空库/异常恢复误删归档文件。
 - 删除操作只删本插件记录与派生文本，不删 AstrBot 事件库副本、QQ 或大模型服务方的记录。
 - 短描述/改写/笔记由模型生成，可能出错，仅作检索线索；模型看到的仍是原图/转写证据。
 

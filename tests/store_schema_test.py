@@ -583,6 +583,54 @@ class StoreSchemaTests(unittest.TestCase):
         self.assertEqual(_schema_owner(db_path), SCHEMA_OWNER)
         self.assertIsNotNone(store.get("umo-a", image["image_id"]))
 
+    # ── 12. AUD-043: empty-table guard for archive orphan cleanup ────────────
+
+    def test_empty_images_table_skips_archive_orphan_cleanup_with_warning(self) -> None:
+        archive_dir = self.root / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        keep_a = archive_dir / "img_preserved_a.png"
+        keep_b = archive_dir / "img_preserved_b.jpg"
+        keep_a.write_bytes(b"real archived png bytes")
+        keep_b.write_bytes(b"real archived jpg bytes")
+
+        # Brand-new / empty DB with existing archive files on disk must NOT wipe them.
+        with self.assertLogs(_store_module.logger, level="WARNING") as logs:
+            store = self._open()
+        self.assertTrue(
+            any("orphan cleanup skipped" in line and "images table is empty" in line for line in logs.output),
+            logs.output,
+        )
+        self.assertTrue(keep_a.is_file())
+        self.assertTrue(keep_b.is_file())
+        self.assertEqual(store.stats()["images"], 0)
+
+        # Reopening an existing DB whose images table has 0 rows still preserves files.
+        store.close()
+        self.store = None
+        with self.assertLogs(_store_module.logger, level="WARNING") as logs2:
+            store = self._open()
+        self.assertTrue(any("orphan cleanup skipped" in line for line in logs2.output))
+        self.assertTrue(keep_a.is_file())
+        self.assertTrue(keep_b.is_file())
+
+        # Once a valid row exists in images, reopening cleans unreferenced orphans normally.
+        saved = _add_fake_image(store)
+        store.close()
+        self.store = None
+        reopened = self._open()
+        self.assertTrue((self.root / saved["blob_rel"]).is_file())
+        self.assertFalse(keep_a.exists())
+        self.assertFalse(keep_b.exists())
+
+    def test_empty_images_table_still_cleans_lone_tmp_files(self) -> None:
+        archive_dir = self.root / "archive"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = archive_dir / "img_partial.png.tmp"
+        tmp_file.write_bytes(b"partial write")
+        store = self._open()
+        self.assertFalse(tmp_file.exists())
+        self.assertEqual(store.stats()["images"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
